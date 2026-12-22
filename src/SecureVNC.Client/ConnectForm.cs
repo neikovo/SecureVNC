@@ -275,9 +275,7 @@ internal sealed class ConnectForm : Form
         try
         {
             var trust = TrustStore.Load();
-            trust.Import(dlg.FileName);
-            using var ca = new X509Certificate2(dlg.FileName);
-            _status.Text = $"Trusted: {ca.Subject}";
+            _status.Text = trust.Import(dlg.FileName);
         }
         catch (Exception ex)
         {

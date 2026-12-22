@@ -67,17 +67,17 @@ internal static class Program
         Application.Run(new MainForm(firstRun, user));
     }
 
-    /// <summary>Sends the master password to the local auth service; null when it is unlocked, otherwise the reason.</summary>
-    internal static string? Unlock(string masterPassword)
+    /// <summary>Sends the master password to the local auth service (setup or unlock); null when accepted, otherwise the reason.</summary>
+    private static string? SendPassword(string op, string masterPassword)
     {
-        var r = AuthPipe.Send(new AuthPipeRequest { Op = "unlock", Password = masterPassword }, 30_000);
-        return r.Ok ? null : r.Error ?? "Could not unlock.";
+        var r = AuthPipe.Send(new AuthPipeRequest { Op = op, Password = masterPassword }, 30_000);
+        return r.Ok ? null : r.Error ?? "The auth server refused.";
     }
 
     private static void RunAuthConsole(bool firstRun)
     {
         var paths = new AuthPaths(AuthPaths.DefaultDir);
-        ServerPaths.UseDataDir(paths.DataDir);   // users = the auth server's administrators
+        ServerPaths.UseDataDir(paths.DataDir);   // for the log
         Log.Source = "auth-console";
         try
         {
@@ -89,50 +89,56 @@ internal static class Program
             return;
         }
 
-        // 1. Master password: set it the first time (sealing older data), or unlock the service after a restart.
-        if (!paths.IsInitialized)
-        {
-            using var create = new MasterPasswordDialog(MasterPasswordMode.Create, (_, newPassword) =>
-            {
-                AuthData.Initialize(paths, newPassword, Log.Info);
-                if (AuthPipe.State() is not null) Unlock(newPassword);
-                return null;
-            }, migrating: paths.HasLegacyData);
-            if (create.ShowDialog() != DialogResult.OK) return;
-        }
-        var state = AuthPipe.State();
-        if (state == "locked")
-        {
-            using var unlock = new MasterPasswordDialog(MasterPasswordMode.Unlock, (password, _) => Unlock(password));
-            if (unlock.ShowDialog() != DialogResult.OK) return;
-            state = AuthPipe.State();
-        }
-        if (state is null)
-        {
-            MessageBox.Show("The SecureVNC Auth Server service is not running. Start it (Services > SecureVNC Auth Server), then open the Auth Console again.", "SecureVNC", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-
-        // 2. New authenticator secrets are sealed to the vault (works while locked: public key only).
-        UserStore.SealSecret = secret => Vault.SealToText(paths, secret);
-
-        // 3. Administrator login, checked by the unlocked service (the console itself never holds the vault key).
+        AuthConnection connection;
         string? user = null;
-        if (UserStore.Load().Users.Count > 0)
+        try
         {
-            if (state != "unlocked")
+            // 1. Master password: set it the first time (older data moves into the vault), or unlock after a restart.
+            var status = AuthPipe.Status();
+            if (status?.State == "not-set-up")
             {
-                MessageBox.Show("The auth server must be running and unlocked to check your login.", "SecureVNC", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                using var create = new MasterPasswordDialog(MasterPasswordMode.Create, (_, password) => SendPassword("setup", password), migrating: paths.HasLegacyData);
+                if (create.ShowDialog() != DialogResult.OK) return;
+                status = AuthPipe.Status();
+            }
+            if (status?.State == "locked")
+            {
+                using var unlock = new MasterPasswordDialog(MasterPasswordMode.Unlock, (password, _) => SendPassword("unlock", password));
+                if (unlock.ShowDialog() != DialogResult.OK) return;
+                status = AuthPipe.Status();
+            }
+            if (status?.State != "unlocked")
+            {
+                MessageBox.Show("The SecureVNC Auth Server service is not running. Start it (Services > SecureVNC Auth Server), then open the Auth Console again.",
+                    "SecureVNC", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            using var login = new LoginDialog("Unlock the SecureVNC Auth Console with an administrator: password and the code from Google Authenticator.",
-                (name, password, code) =>
-                {
-                    var r = AuthPipe.Send(new AuthPipeRequest { Op = "verify", User = name, Password = password, Code = code }, 10_000);
-                    return r.Ok ? null : (r.Error ?? "Wrong user name, password or code.") + " A code can be used only once: wait for the next one.";
-                });
-            if (login.ShowDialog() != DialogResult.OK) return;
-            user = login.UserName;
+
+            // 2. Administrator login, checked by the service. Without any administrator yet the service lets the console in.
+            string? session = null;
+            if (status.NoUsers)
+            {
+                session = AuthPipe.Send(new AuthPipeRequest { Op = "login" }).Session;
+            }
+            else
+            {
+                using var login = new LoginDialog("Unlock the SecureVNC Auth Console with an administrator: password and the code from Google Authenticator.",
+                    (name, password, code) =>
+                    {
+                        var r = AuthPipe.Send(new AuthPipeRequest { Op = "login", User = name, Password = password, Code = code }, 10_000);
+                        session = r.Session;
+                        return r.Ok ? null : (r.Error ?? "Wrong user name, password or code.") + " A code can be used only once: wait for the next one.";
+                    });
+                if (login.ShowDialog() != DialogResult.OK) return;
+                user = login.UserName;
+            }
+            connection = new AuthConnection(session!);
         }
-        Application.Run(new AuthMainForm(paths, firstRun, user));
+        catch (Exception ex) when (ex is FakeAuthServiceException or IOException or TimeoutException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(ex.Message, "SecureVNC", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+        Application.Run(new AuthMainForm(paths, connection, firstRun, user));
     }
 }

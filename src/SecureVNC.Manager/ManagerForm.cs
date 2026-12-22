@@ -155,8 +155,11 @@ internal sealed class UsersPanel : FlowLayoutPanel
 {
     private readonly ListView _list = new() { View = View.Details, FullRowSelect = true, MultiSelect = false, Width = 615, Height = 170, HideSelection = false };
 
-    public UsersPanel()
+    private readonly IUserAdmin _users;
+
+    public UsersPanel(IUserAdmin users)
     {
+        _users = users;
         FlowDirection = FlowDirection.TopDown;
         AutoSize = true;
         WrapContents = false;
@@ -178,13 +181,13 @@ internal sealed class UsersPanel : FlowLayoutPanel
     public void Reload()
     {
         _list.Items.Clear();
-        foreach (var u in UserStore.Load().Users.OrderBy(u => u.Name, StringComparer.OrdinalIgnoreCase))
+        foreach (var u in _users.List().OrderBy(u => u.Name, StringComparer.OrdinalIgnoreCase))
             _list.Items.Add(new ListViewItem([u.Name, u.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm")]));
     }
 
     public void Dialog(UserDialogMode mode, string? name, string? intro = null)
     {
-        using var dlg = new UserDialog(mode, name, intro);
+        using var dlg = new UserDialog(_users, mode, name, intro);
         if (dlg.ShowDialog(FindForm()) != DialogResult.OK) return;
         Reload();
         var done = mode switch
@@ -210,13 +213,8 @@ internal sealed class UsersPanel : FlowLayoutPanel
     {
         if (MessageBox.Show(FindForm(), $"Remove '{name}'? Open connections of this user stay open until they disconnect.",
                 "SecureVNC", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-        var store = UserStore.Load();
-        if (store.Find(name) is { } u)
-        {
-            store.Users.Remove(u);
-            store.Save();
-            Log.Info($"Removed user '{name}'");
-        }
+        _users.Remove(name);
+        Log.Info($"Removed user '{name}'");
         Reload();
     }
 }

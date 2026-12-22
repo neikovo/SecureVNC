@@ -67,7 +67,7 @@ You can switch a computer between modes later (SecureVNC Manager → **Join auth
 ### Step 2 – your computer
 
 1. Run the setup and choose **Client only** (or unzip the portable client).
-2. Start **SecureVNC Client** and click **Import CA…** for each `.cer` file from step 1.
+2. Start **SecureVNC Client** and click **Import CA…** for each `.cer` file from step 1. Such a file is trusted only for the computer it came from; connect by that computer's **name**. If you use its IP address, the client asks once.
    (Without importing, the client shows the certificate fingerprint on the first connection; compare it with the one in SecureVNC Manager on that computer.)
 
 Continue with [5. Connecting](#5-connecting).
@@ -162,7 +162,8 @@ Notes:
 | See who logged in where | Auth Console → **Audit** |
 | New join key (old one leaked) | Auth Console → **New join key…** (joined computers keep working) |
 | Lock the Auth Server immediately | Auth Console → **Lock now** |
-| Change the master password | Auth Console → **Change master password…** |
+| Change the master password | Auth Console → **Change master password…** (delete older backups afterwards: they open with the old password) |
+| Let a reinstalled computer back in | Auth Console → **Computers** → **Allow re-join** |
 | Disconnect everyone from a computer | Tray icon → **Disconnect all**, or SecureVNC Manager → **Restart service** |
 | Service status / restart | SecureVNC Manager or Auth Console, or `services.msc` (*SecureVNC Server*, *SecureVNC Auth Server*) |
 
@@ -174,7 +175,7 @@ SecureVNC Manager and the Auth Console ask for a SecureVNC login (password + cod
 
 - You can install SecureVNC (joined to the Auth Server) **before** taking the image, or install it after cloning.
 - On first start a clone notices that its computer name or Windows machine GUID changed, creates its own keys and joins the Auth Server again with the saved join key.
-- Give every clone its **own computer name** (Windows requires this on the network anyway). A clone that still has the original's name is treated as the same computer.
+- Give every clone its **own computer name before it starts on the network**. A clone that still has the original's name is treated as the same computer.
 - An image contains the join key. Treat images as confidential; after an image leaks, create a **New join key** and update the image.
 
 ---
@@ -183,7 +184,9 @@ SecureVNC Manager and the Auth Console ask for a SecureVNC login (password + cod
 
 **Updating:** run the new setup over the old one. Users, keys and certificates are kept.
 
+- Auth Server updated from 1.4–1.6: open the Auth Console and enter the master password; the data moves into the new sealed file. Then check in **Audit** that you know every administrator listed under UPGRADED, and change the master password once.
 - Auth Server updated from 1.2.x/1.3.x: the Auth Console asks you to set a **master password** and seals the existing keys. The Auth Server stays locked until you do.
+- From 1.7 on SecureVNC is always installed in Program Files. If an older version was installed elsewhere, delete that folder after updating.
 
 **Uninstalling:** **Settings → Apps → SecureVNC**. You are asked whether to delete users, keys and certificates as well (default: keep them, so a reinstall works with the same clients).
 
@@ -210,7 +213,9 @@ SecureVNC Manager and the Auth Console ask for a SecureVNC login (password + cod
 | "Too many failed attempts" | 5 failures lock the account and your address for 5 minutes. |
 | "… does not have a certificate from your organization's auth server" | The computer is not joined (or it is an impostor). Join it, or use Emergency login only if it really uses local accounts. |
 | "This computer is blocked in the Auth Console" / "waits for approval" | Auth Console → Computers → **Approve / allow**. |
-| "A computer named … is already registered" | Another computer used this name. Delete the old entry in the Auth Console, or rename the computer. |
+| "A computer named … is already registered" | The computer was reinstalled, left the auth server, or another one uses this name. If it really is the same computer: Auth Console → **Computers** → select it (**RE-JOIN?**) → **Allow re-join**, then join again within 15 minutes. |
+| "The auth server data was changed outside the auth server" | Someone or something modified `vault.json`. Restore it from a backup and find out who has administrator rights on the server. |
+| "Another program … pretends to be the SecureVNC Auth Server" | Do not enter the master password. Check the server for malware. |
 | Services do not start, Event Log says the data folder is not trustworthy | Something in `%ProgramData%\SecureVNC` was not created by an administrator. Delete the folder as administrator and run the setup again. |
 | The RDP session to the computer ends when you log in with SecureVNC | Normal Windows behaviour: Windows 10/11 allows one active session, so logging in at the console takes the user's RDP session over. |
 

@@ -20,6 +20,9 @@ AppPublisher=SecureVNC
 DefaultDirName={autopf}\SecureVNC
 DefaultGroupName=SecureVNC
 DisableProgramGroupPage=yes
+; Always Program Files: the service runs as SYSTEM, and in most other folders any user could replace its program.
+DisableDirPage=yes
+UsePreviousAppDir=no
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

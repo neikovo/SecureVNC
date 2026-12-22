@@ -39,12 +39,12 @@ public static class CentralProtocol
         stream.Flush();
     }
 
-    public static T Read<T>(Stream stream)
+    public static T Read<T>(Stream stream, int maxBytes = MaxMessageBytes)
     {
         Span<byte> header = stackalloc byte[4];
         stream.ReadExactly(header);
         uint length = BinaryPrimitives.ReadUInt32BigEndian(header);
-        if (length is 0 or > MaxMessageBytes) throw new InvalidDataException("Bad message length");
+        if (length == 0 || length > maxBytes) throw new InvalidDataException("Bad message length");
         var body = new byte[length];
         stream.ReadExactly(body);
         return JsonSerializer.Deserialize<T>(body, ServerConfig.Json) ?? throw new InvalidDataException("Empty message");

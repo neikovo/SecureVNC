@@ -18,8 +18,9 @@ namespace SecureVNC.AuthServer;
 /// <summary>
 /// SecureVNC Auth Server: administrators (password + Google Authenticator) are kept here, viewers get tickets here,
 /// computers join with the join key and get a certificate from the organization CA. Every decision goes to the audit.
-/// All secrets are sealed with the master password (see <see cref="Vault"/>): after a restart the server is locked -
-/// it does not even listen on the network - until an administrator unlocks it in the Auth Console (local pipe).
+/// All data is in one file sealed with the master password (see <see cref="Vault"/>): after a restart the server is
+/// locked - it does not even listen on the network - until an administrator unlocks it in the Auth Console. This service
+/// is the only one that writes the file; the console asks for every change over a local pipe.
 /// </summary>
 public sealed partial class CentralAuthService(AuthPaths paths)
 {
@@ -35,6 +36,10 @@ public sealed partial class CentralAuthService(AuthPaths paths)
     private DateTime _credsCheckedUtc;
     private X509Certificate2? _ca;
     private X509Certificate2? _caKey;
+    private Vault? _vault;
+    private readonly Dictionary<string, DateTime> _sessions = [];   // logged-in Auth Consoles
+    private static readonly TimeSpan SessionLife = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan RequestDeadline = TimeSpan.FromSeconds(20);
     private string? _listenAddress;
     private readonly ConnectionLimiter _limiter = new(maxTotal: 64, maxPerAddress: 8);
     private readonly TicketBook _tickets = new();
@@ -70,6 +75,19 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         Log.Info("Auth server stopped");
     }
 
+    private Vault Data => _vault ?? throw new InvalidOperationException("The auth server is locked.");
+
+    /// <summary>First start: sets the master password (a new organization CA, or the data of a version before 1.4).</summary>
+    public void Setup(string masterPassword)
+    {
+        lock (_stateLock)
+        {
+            if (paths.IsInitialized) throw new InvalidOperationException("The master password is already set.");
+            AuthData.Setup(paths, masterPassword, AuditLine).Dispose();
+            Unlock(masterPassword);
+        }
+    }
+
     /// <summary>Opens the vault with the master password and starts serving the network.</summary>
     public void Unlock(string masterPassword)
     {
@@ -80,18 +98,23 @@ public sealed partial class CentralAuthService(AuthPaths paths)
             if (_unlockThrottle.IsLocked("unlock")) throw new InvalidOperationException("Too many wrong master passwords. Wait 5 minutes.");
             try
             {
-                Vault.Unlock(paths, masterPassword);
+                _vault = AuthData.Open(paths, masterPassword, AuditLine);
             }
-            catch (System.Security.Cryptography.CryptographicException)
+            catch (CryptographicException)
             {
                 _unlockThrottle.Fail("unlock");
                 AuditLine("UNLOCK-FAILED  wrong master password");
                 Thread.Sleep(1000);
                 throw new InvalidOperationException("Wrong master password.");
             }
+            catch (InvalidDataException ex)
+            {
+                AuditLine($"UNLOCK-FAILED  {ex.Message}");
+                throw new InvalidOperationException(ex.Message);
+            }
             _unlockThrottle.Success("unlock");
-            _caKey = AuthData.OpenCa(paths);
-            _ca = new X509Certificate2(File.ReadAllBytes(paths.CaCertFile));
+            _caKey = AuthData.OpenCa(_vault);
+            _ca = new X509Certificate2(_caKey.Export(X509ContentType.Cert));
             _throttle = new AuthThrottle(_config.MaxFailedAttempts, TimeSpan.FromMinutes(_config.LockoutMinutes));
             _creds = null;
             GetCredentials();
@@ -116,28 +139,56 @@ public sealed partial class CentralAuthService(AuthPaths paths)
             _listener?.Stop();
             _caKey.Dispose();
             _caKey = null;
-            lock (_credsLock) _creds = null;
-            Vault.Lock();
+            lock (_credsLock)
+            {
+                _creds?.ServerCertificate.Dispose();   // also deletes its temporary Windows key file
+                _creds = null;
+            }
+            _vault?.Dispose();
+            _vault = null;
+            lock (_sessions) _sessions.Clear();
             AuditLine($"LOCKED  ({reason})");
         }
     }
 
-    /// <summary>Local pipe for the Auth Console: status, unlock, lock, administrator login check, join key.</summary>
+    /// <summary>
+    /// Local pipe for the Auth Console. One pipe object for the whole life of the service: if it were created anew for
+    /// each request, another program could take the name in between. FirstPipeInstance refuses to share a name that
+    /// someone already took.
+    /// </summary>
     private async Task PipeLoopAsync()
     {
         var security = new PipeSecurity();
         foreach (var sid in new[] { WellKnownSidType.BuiltinAdministratorsSid, WellKnownSidType.LocalSystemSid })
             security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(sid, null), PipeAccessRights.FullControl, AccessControlType.Allow));
 
+        if (!ServerPaths.IsAdministrator())   // only the self-test: the real service runs as SYSTEM
+            security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User!, PipeAccessRights.FullControl, AccessControlType.Allow));
+
         while (!_cts.IsCancellationRequested)
         {
             try
             {
                 using var pipe = NamedPipeServerStreamAcl.Create(AuthPipe.Name, PipeDirection.InOut, 1,
-                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security);
-                await pipe.WaitForConnectionAsync(_cts.Token);
-                var request = CentralProtocol.Read<AuthPipeRequest>(pipe);
-                CentralProtocol.Write(pipe, HandlePipe(request));
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 0, 0, security);
+                while (!_cts.IsCancellationRequested)
+                {
+                    await pipe.WaitForConnectionAsync(_cts.Token);
+                    try
+                    {
+                        // A console that connects and says nothing must not block the others.
+                        using var silent = new Timer(_ => { try { pipe.Disconnect(); } catch { /* already gone */ } }, null, 10_000, Timeout.Infinite);
+                        var request = CentralProtocol.Read<AuthPipeRequest>(pipe);
+                        silent.Change(Timeout.Infinite, Timeout.Infinite);
+                        CentralProtocol.Write(pipe, HandleConsole(request));
+                        pipe.WaitForPipeDrain();
+                    }
+                    catch (Exception ex) when (ex is IOException or InvalidDataException or System.Text.Json.JsonException or InvalidOperationException)
+                    {
+                        Log.Info($"Auth Console pipe: {ex.Message}");
+                    }
+                    if (pipe.IsConnected) pipe.Disconnect();
+                }
             }
             catch (OperationCanceledException)
             {
@@ -145,46 +196,189 @@ public sealed partial class CentralAuthService(AuthPaths paths)
             }
             catch (Exception ex)
             {
-                Log.Info($"Unlock pipe: {ex.Message}");
-                try { await Task.Delay(500, _cts.Token); } catch (OperationCanceledException) { break; }
+                Log.Info($"Auth Console pipe not available (is another program using its name?): {ex.Message}");
+                try { await Task.Delay(5000, _cts.Token); } catch (OperationCanceledException) { break; }
             }
         }
     }
 
-    private AuthPipeResponse HandlePipe(AuthPipeRequest r)
+    private string NewSession()
+    {
+        var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        lock (_sessions)
+        {
+            foreach (var old in _sessions.Where(s => s.Value < DateTime.UtcNow).Select(s => s.Key).ToList()) _sessions.Remove(old);
+            _sessions[id] = DateTime.UtcNow + SessionLife;
+        }
+        return id;
+    }
+
+    private bool SessionValid(string? id)
+    {
+        lock (_sessions)
+        {
+            if (id is null || !_sessions.TryGetValue(id, out var until) || until < DateTime.UtcNow) return false;
+            _sessions[id] = DateTime.UtcNow + SessionLife;
+            return true;
+        }
+    }
+
+    /// <summary>One request of the Auth Console (also called directly by the self-test).</summary>
+    public AuthPipeResponse HandleConsole(AuthPipeRequest r)
     {
         try
         {
             switch (r.Op)
             {
                 case "status":
-                    return new AuthPipeResponse { Ok = true, State = State };
+                    return Status();
+                case "setup":
+                    Setup(r.Password ?? "");
+                    return Status();
                 case "unlock":
                     Unlock(r.Password ?? "");
-                    return new AuthPipeResponse { Ok = true, State = State };
+                    return Status();
                 case "lock":
                     Lock("Auth Console");
-                    return new AuthPipeResponse { Ok = true, State = State };
-                case "verify":
-                {
-                    if (State != "unlocked") return new AuthPipeResponse { Error = "The auth server is locked." };
-                    string key = $"console:{(r.User ?? "").ToLowerInvariant()}";
-                    bool ok = !_throttle.IsLocked(key) && UserStore.Authenticate(paths.UsersFile, r.User ?? "", r.Password ?? "", r.Code ?? "");
-                    if (ok) _throttle.Success(key); else { _throttle.Fail(key); Thread.Sleep(1000); }
-                    AuditLine($"{(ok ? "CONSOLE-LOGIN" : "CONSOLE-LOGIN-FAILED")}  user '{r.User}'");
-                    return ok ? new AuthPipeResponse { Ok = true } : new AuthPipeResponse { Error = "Wrong user name, password or code." };
-                }
-                case "joinkey":
-                    if (State != "unlocked") return new AuthPipeResponse { Error = "The auth server is locked." };
-                    return new AuthPipeResponse { Ok = true, JoinKey = AuthData.ReadJoinKey(paths) };
-                default:
-                    return new AuthPipeResponse { Error = "Unknown request." };
+                    return Status();
+                case "login":
+                    return ConsoleLogin(r);
             }
+            if (!SessionValid(r.Session)) return new AuthPipeResponse { Error = "Log in to the Auth Console again.", State = State };
+            return Manage(r);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or CryptographicException or FormatException)
         {
-            return new AuthPipeResponse { Error = ex.Message, State = State };
+            return new AuthPipeResponse { Error = ex is ObjectDisposedException ? "The auth server is locked." : ex.Message, State = State };
         }
+    }
+
+    private AuthPipeResponse Status()
+    {
+        var state = State;
+        return new AuthPipeResponse { Ok = true, State = state, NoUsers = state == "unlocked" && Data.Read(s => s.Users.Count == 0) };
+    }
+
+    private AuthPipeResponse ConsoleLogin(AuthPipeRequest r)
+    {
+        if (Data.Read(s => s.Users.Count == 0))   // right after setup: the first administrator is about to be added
+            return new AuthPipeResponse { Ok = true, Session = NewSession() };
+        var user = r.User ?? "";
+        string key = $"console:{user.ToLowerInvariant()}";
+        bool ok = !_throttle.IsLocked(key) && CheckLogin(user, r.Password ?? "", r.Code ?? "") is not null;
+        if (ok) _throttle.Success(key); else { _throttle.Fail(key); Thread.Sleep(1000); }
+        AuditLine($"{(ok ? "CONSOLE-LOGIN" : "CONSOLE-LOGIN-FAILED")}  user '{user}'");
+        return ok ? new AuthPipeResponse { Ok = true, Session = NewSession() } : new AuthPipeResponse { Error = "Wrong user name, password or code." };
+    }
+
+    private AuthPipeResponse Manage(AuthPipeRequest r)
+    {
+        var done = new AuthPipeResponse { Ok = true };
+        var name = r.User ?? "";
+        UserRecord User(AuthState s) => s.FindUser(name) ?? throw new InvalidOperationException($"No administrator '{name}'.");
+        ComputerRecord Computer(AuthState s) => s.FindComputer(r.Computer ?? "") ?? throw new InvalidOperationException($"No computer '{r.Computer}'.");
+        string PasswordHash()
+        {
+            if (UserStore.CheckPassword(r.Password ?? "") is { } problem) throw new ArgumentException(problem);
+            return PasswordHasher.Hash(r.Password!);
+        }
+        string Secret()
+        {
+            if (Convert.FromBase64String(r.Secret ?? "").Length < 16) throw new ArgumentException("Bad authenticator secret.");
+            return r.Secret!;
+        }
+
+        switch (r.Op)
+        {
+            case "list":
+                Data.Read(s =>
+                {
+                    done.Users = s.Users.Select(u => new AuthUserInfo(u.Name, u.CreatedUtc)).ToList();
+                    done.Computers = System.Text.Json.JsonSerializer.Deserialize<List<ComputerRecord>>(System.Text.Json.JsonSerializer.Serialize(s.Computers));
+                    done.RequireApproval = s.RequireApproval;
+                    return true;
+                });
+                done.State = State;
+                return done;
+            case "joinkey":
+                done.JoinKey = Data.Read(s => s.JoinKey);
+                return done;
+            case "newjoinkey":
+                done.JoinKey = Data.Update(s => s.JoinKey = CentralProtocol.NewJoinKey());
+                AuditLine("JOIN-KEY  changed in the Auth Console");
+                return done;
+            case "adduser":
+            {
+                if (!UserStore.IsValidName(name)) throw new ArgumentException("User name: " + UserStore.NameRules);
+                var record = new UserRecord { Name = name, PasswordHash = PasswordHash(), TotpSecret = Secret(), LastTotpStep = r.Step, CreatedUtc = DateTime.UtcNow };
+                Data.Update(s =>
+                {
+                    if (s.FindUser(name) is not null) throw new InvalidOperationException($"'{name}' already exists.");
+                    s.Users.Add(record);
+                });
+                break;
+            }
+            case "setpassword":
+            {
+                var hash = PasswordHash();
+                Data.Update(s => { User(s).PasswordHash = hash; });
+                break;
+            }
+            case "setsecret":
+            {
+                var secret = Secret();
+                Data.Update(s =>
+                {
+                    var u = User(s);
+                    (u.TotpSecret, u.LastTotpStep) = (secret, r.Step);
+                });
+                break;
+            }
+            case "removeuser":
+                Data.Update(s =>
+                {
+                    var u = User(s);
+                    if (s.Users.Count == 1) throw new InvalidOperationException("This is the last administrator. Add another one first.");
+                    s.Users.Remove(u);
+                });
+                break;
+            case "block":
+                Data.Update(s => { Computer(s).Revoked = true; });
+                break;
+            case "allow":
+                Data.Update(s =>
+                {
+                    var c = Computer(s);
+                    c.Revoked = c.Pending = false;
+                });
+                break;
+            case "delete":
+                Data.Update(s => { s.Computers.Remove(Computer(s)); });
+                break;
+            case "allowrejoin":
+                Data.Update(s => { Computer(s).RejoinAllowedUntilUtc = DateTime.UtcNow.AddMinutes(15); });
+                break;
+            case "approval":
+                Data.Update(s => { s.RequireApproval = r.Flag; });
+                break;
+            case "changemaster":
+                Data.ChangePassword(r.Password ?? "", r.NewPassword ?? "");
+                break;
+            default:
+                return new AuthPipeResponse { Error = "Unknown request." };
+        }
+        AuditLine($"CONSOLE  {r.Op} {name}{r.Computer}{(r.Op == "approval" ? r.Flag ? "required" : "not required" : "")}");
+        return done;
+    }
+
+    /// <summary>Password and code of an administrator; uses the code up. Returns the name as stored, or null.</summary>
+    private string? CheckLogin(string user, string password, string code)
+    {
+        var record = Data.Read(s => s.FindUser(user) is { } u
+            ? new UserRecord { Name = u.Name, PasswordHash = u.PasswordHash, TotpSecret = u.TotpSecret, LastTotpStep = u.LastTotpStep } : null);
+        if (UserStore.CheckLogin(record, password, code, Convert.FromBase64String) is not { } login) return null;
+        // The administrator may have been removed or changed during the slow password check.
+        return Data.Update(s => UserStore.UseCode(s.FindUser(user), login)) ? record!.Name : null;
     }
 
     private async Task AcceptLoop(TcpListener listener, CancellationToken token)
@@ -235,6 +429,7 @@ public sealed partial class CentralAuthService(AuthPaths paths)
     private void Handle(TcpClient tcp, IPAddress ip)
     {
         using var _ = tcp;
+        using var deadline = new LoginDeadline(tcp, RequestDeadline);
         try
         {
             var ns = tcp.GetStream();
@@ -251,7 +446,7 @@ public sealed partial class CentralAuthService(AuthPaths paths)
             var request = CentralProtocol.Read<CentralRequest>(ssl);
             var response = request.Op switch
             {
-                "enroll" => Enroll(request, ip),
+                "enroll" => Enroll(request, computerCert, ip),
                 "renew" => WithComputer(computerCert, ip, c => Renew(request, c, ip), allowPending: true),
                 "verify" => WithComputer(computerCert, ip, c => Verify(request, c, ip)),
                 "ping" => WithComputer(computerCert, ip, c => new CentralResponse { Ok = true, MachineName = c.Name }),
@@ -261,7 +456,7 @@ public sealed partial class CentralAuthService(AuthPaths paths)
             };
             CentralProtocol.Write(ssl, response);
         }
-        catch (Exception ex) when (ex is IOException or AuthenticationException or InvalidDataException or System.Text.Json.JsonException)
+        catch (Exception ex) when (ex is IOException or AuthenticationException or InvalidDataException or System.Text.Json.JsonException or ObjectDisposedException)
         {
             Log.Info($"{ip}: {ex.Message}");
         }
@@ -271,7 +466,10 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         }
     }
 
-    /// <summary>A computer certificate, when sent, must come from the organization CA.</summary>
+    /// <summary>
+    /// A computer certificate, when sent, must come from the organization CA. An expired one is let through here so that
+    /// a computer that was off for a while can prove who it is when joining again; nothing else accepts it.
+    /// </summary>
     private bool ValidateComputerCertificate(object sender, X509Certificate? cert, X509Chain? _, SslPolicyErrors errors)
     {
         if (cert is null) return true;   // joining computer; requests other than "enroll" are refused below
@@ -279,6 +477,7 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
         chain.ChainPolicy.CustomTrustStore.Add(_ca!);
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.VerificationFlags = X509VerificationFlags.IgnoreNotTimeValid;
         chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.2"));   // clientAuth
         return chain.Build(new X509Certificate2(cert));
     }
@@ -286,7 +485,8 @@ public sealed partial class CentralAuthService(AuthPaths paths)
     private CentralResponse WithComputer(X509Certificate2? cert, IPAddress ip, Func<ComputerRecord, CentralResponse> action, bool allowPending = false)
     {
         if (cert is null) return new CentralResponse { Error = "This computer has not joined." };
-        var computer = ComputerStore.Load(paths).BySerial(cert.SerialNumber);
+        if (cert.NotAfter < DateTime.Now) return new CentralResponse { Error = "This computer's certificate has expired. Join it again." };
+        var computer = Data.Read(s => s.BySerial(cert.SerialNumber));
         if (computer is null || computer.Revoked)
         {
             AuditLine($"REFUSED  computer certificate {cert.Subject} from {ip}: {(computer is null ? "unknown or deleted" : "blocked")} computer");
@@ -300,12 +500,12 @@ public sealed partial class CentralAuthService(AuthPaths paths)
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")]
     private static partial Regex ComputerNamePattern();
 
-    private CentralResponse Enroll(CentralRequest r, IPAddress ip)
+    private CentralResponse Enroll(CentralRequest r, X509Certificate2? cert, IPAddress ip)
     {
         string ipKey = $"enroll:{ip}";
-        if (_throttle!.IsLocked(ipKey)) return new CentralResponse { Error = "Too many failed attempts. Try again later." };
+        if (_throttle.IsLocked(ipKey)) return new CentralResponse { Error = "Too many failed attempts. Try again later." };
 
-        var expected = Encoding.ASCII.GetBytes(CentralProtocol.NormalizeJoinKey(AuthData.ReadJoinKey(paths)));
+        var expected = Encoding.ASCII.GetBytes(CentralProtocol.NormalizeJoinKey(Data.Read(s => s.JoinKey)));
         var given = Encoding.ASCII.GetBytes(CentralProtocol.NormalizeJoinKey(r.JoinKey));
         if (!CryptographicOperations.FixedTimeEquals(expected, given))
         {
@@ -320,73 +520,93 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         if (!ComputerNamePattern().IsMatch(name) || string.IsNullOrEmpty(r.PublicKey))
             return new CentralResponse { Error = "Bad request." };
         var guid = r.MachineGuid ?? "";
+        if (guid.Length > 64) return new CentralResponse { Error = "Bad request." };
 
-        // A name that belongs to another registered computer cannot be taken over (its certificate is what
-        // viewers trust for that name). Remove the old entry in the Auth Console first.
-        var computers = ComputerStore.Load(paths).Computers;
-        if (computers.Any(c => c.Revoked && c.Same(name, guid)))
-        {
-            AuditLine($"JOIN-REFUSED  {name} from {ip}: the computer is blocked");
-            return new CentralResponse { Error = "This computer is blocked in the Auth Console." };
-        }
-        var taken = computers.FirstOrDefault(c =>
-            string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(c.MachineGuid, guid, StringComparison.OrdinalIgnoreCase));
-        if (taken is not null)
-        {
-            AuditLine($"JOIN-REFUSED  {name} from {ip}: the name belongs to another registered computer");
-            return new CentralResponse { Error = $"A computer named {name} is already registered. Remove it in the Auth Console first." };
-        }
-
-        var (cert, certAddress) = Issue(name, guid, r.PublicKey, ip);
+        // Viewers trust a name because of its certificate, so a registered name is not given away for the join key alone:
+        // every joined computer holds that key, and plain clones even share the machine GUID. The computer proves itself
+        // with its current certificate, or an administrator allows the re-join. The registered computer is not touched
+        // by a refused attempt. Decided and recorded in one step, so two requests cannot both get the name.
+        string? refusal = null, audit = null;
         bool pending = false;
-        ComputerStore.Update(paths, store =>
+        X509Certificate2? issued = null;
+        Data.Update(s =>
         {
-            var record = store.Computers.FirstOrDefault(c => c.Same(name, guid));
-            if (record is null)
+            var record = s.FindComputer(name);
+            if (record is { Revoked: true })
             {
-                record = new ComputerRecord { Name = name, MachineGuid = guid, Pending = AuthConfig.Load(paths).RequireApproval };   // read now: changed in the Auth Console without restart
-                store.Computers.Add(record);
+                refusal = "This computer is blocked in the Auth Console.";
+                audit = $"JOIN-REFUSED  {name} from {ip}: the computer is blocked";
+                return;
             }
+            if (record is not null)
+            {
+                bool proven = cert is not null && record.Same(name, guid) && record.Serials.Contains(cert.SerialNumber, StringComparer.OrdinalIgnoreCase);
+                if (!proven && record.RejoinAllowedUntilUtc < DateTime.UtcNow)
+                {
+                    record.RejoinRequestedUtc = DateTime.UtcNow;
+                    record.RejoinRequestedFrom = AuthData.Display(ip);
+                    refusal = $"A computer named {name} is already registered. If this is the same computer (reinstalled), select it in the " +
+                              "Auth Console > Computers, click 'Allow re-join' and join again within 15 minutes.";
+                    audit = $"JOIN-REFUSED  {name} from {ip}: the name is registered and the request does not prove to be that computer";
+                    return;
+                }
+            }
+            else
+            {
+                record = new ComputerRecord { Name = name, Pending = s.RequireApproval };
+                s.Computers.Add(record);
+            }
+            (issued, var certAddress) = Issue(s, name, r.PublicKey, ip);
             pending = record.Pending;
-            record.Serials = [cert.SerialNumber];   // joining again replaces the old certificates
+            record.MachineGuid = guid;
+            record.Serials = [issued.SerialNumber];   // joining again replaces the old certificates
             record.CertificateAddress = certAddress;
             record.JoinedUtc = record.LastSeenUtc = DateTime.UtcNow;
             record.LastAddress = AuthData.Display(ip);
-            return 0;
+            (record.RejoinAllowedUntilUtc, record.RejoinRequestedUtc, record.RejoinRequestedFrom) = (default, default, "");
         });
-        AuditLine($"JOINED  {name} from {ip}{(pending ? " - waits for approval" : "")}");
-        return new CentralResponse
+        if (refusal is not null)
         {
-            Ok = true, MachineName = name,
-            Certificate = Convert.ToBase64String(cert.RawData),
-            CaCertificate = Convert.ToBase64String(_ca!.RawData),
-        };
+            AuditLine(audit!);
+            return new CentralResponse { Error = refusal };
+        }
+        AuditLine($"JOINED  {name} from {ip}{(pending ? " - waits for approval" : "")}");
+        return Certificate(name, issued!);
     }
+
+    private CentralResponse Certificate(string name, X509Certificate2 issued) => new()
+    {
+        Ok = true, MachineName = name,
+        Certificate = Convert.ToBase64String(issued.RawData),
+        CaCertificate = Convert.ToBase64String(_ca!.RawData),
+    };
 
     private CentralResponse Renew(CentralRequest r, ComputerRecord computer, IPAddress ip)
     {
         if (string.IsNullOrEmpty(r.PublicKey)) return new CentralResponse { Error = "Bad request." };
-        var (cert, certAddress) = Issue(computer.Name, computer.MachineGuid, r.PublicKey, ip);
-        ComputerStore.Update(paths, store =>
+        var issued = Data.Update(s =>
         {
-            var record = store.BySerial(computer.Serials[0]);
-            if (record is null) return 0;
+            // Read again: it may have been blocked or deleted since the request was accepted.
+            if (s.FindComputer(computer.Name) is not { Revoked: false } record) return null;
+            var (cert, certAddress) = Issue(s, computer.Name, r.PublicKey, ip);
             record.Serials.Add(cert.SerialNumber);
             if (record.Serials.Count > 3) record.Serials.RemoveAt(0);
             record.CertificateAddress = certAddress;
             record.LastSeenUtc = DateTime.UtcNow;
             record.LastAddress = AuthData.Display(ip);
-            return 0;
+            return cert;
         });
+        if (issued is null) return new CentralResponse { Error = "This computer is not allowed." };
         AuditLine($"RENEWED  {computer.Name} at {ip}");
-        return new CentralResponse
-        {
-            Ok = true, MachineName = computer.Name,
-            Certificate = Convert.ToBase64String(cert.RawData),
-            CaCertificate = Convert.ToBase64String(_ca!.RawData),
-        };
+        return Certificate(computer.Name, issued);
     }
+
+    private void Seen(ComputerRecord computer, IPAddress ip) => Data.Update(s =>
+    {
+        if (s.FindComputer(computer.Name) is not { } record) return;
+        record.LastSeenUtc = DateTime.UtcNow;
+        record.LastAddress = AuthData.Display(ip);
+    });
 
     private CentralResponse Verify(CentralRequest r, ComputerRecord computer, IPAddress ip)
     {
@@ -394,18 +614,10 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         var client = r.ClientAddress ?? "?";
         string userKey = $"user:{user.ToLowerInvariant()}", clientKey = $"client:{client}";
 
-        bool ok = !_throttle!.IsLocked(userKey) && !_throttle.IsLocked(clientKey)
-                  && UserStore.Authenticate(paths.UsersFile, user, r.Password ?? "", r.Code ?? "");
+        bool ok = !_throttle.IsLocked(userKey) && !_throttle.IsLocked(clientKey)
+                  && CheckLogin(user, r.Password ?? "", r.Code ?? "") is not null;
 
-        ComputerStore.Update(paths, store =>
-        {
-            if (store.BySerial(computer.Serials[^1]) is { } record)
-            {
-                record.LastSeenUtc = DateTime.UtcNow;
-                record.LastAddress = AuthData.Display(ip);
-            }
-            return 0;
-        });
+        Seen(computer, ip);
 
         if (!ok)
         {
@@ -432,8 +644,8 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         string viewer = AuthData.Display(ip);
         string userKey = $"user:{user.ToLowerInvariant()}", clientKey = $"client:{viewer}";
 
-        bool ok = !_throttle!.IsLocked(userKey) && !_throttle.IsLocked(clientKey)
-                  && UserStore.Authenticate(paths.UsersFile, user, r.Password ?? "", r.Code ?? "");
+        bool ok = !_throttle.IsLocked(userKey) && !_throttle.IsLocked(clientKey)
+                  && CheckLogin(user, r.Password ?? "", r.Code ?? "") is not null;
         if (!ok)
         {
             _throttle.Fail(userKey);
@@ -445,8 +657,7 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         _throttle.Success(userKey);
         _throttle.Success(clientKey);
 
-        var computer = ComputerStore.Load(paths).Computers.FirstOrDefault(c =>
-            string.Equals(c.Name, computerName, StringComparison.OrdinalIgnoreCase));
+        var computer = Data.Read(s => s.FindComputer(computerName));
         if (computer is null || computer.Revoked || computer.Pending)
         {
             AuditLine($"TICKET-REFUSED  user '{user}' from {viewer} to {computerName}: computer {(computer is null ? "not registered" : computer.Revoked ? "blocked" : "waits for approval")}");
@@ -460,7 +671,7 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         var payload = new TicketPayload
         {
             Id = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)),
-            User = UserStore.Load(paths.UsersFile).Find(user)?.Name ?? user,
+            User = Data.Read(s => s.FindUser(user)?.Name) ?? user,
             Computer = computer.Name,
             ClientAddress = viewer,
             Nonce = Convert.ToBase64String(nonce),
@@ -477,20 +688,13 @@ public sealed partial class CentralAuthService(AuthPaths paths)
     private CentralResponse ConfirmTicket(CentralRequest r, ComputerRecord computer, IPAddress ip)
     {
         var payload = _tickets.Confirm(r.TicketId ?? "", computer.Name, r.Nonce ?? "");
+        if (payload is not null && Data.Read(s => s.FindUser(payload.User)) is null) payload = null;   // removed since
         if (payload is null)
         {
             AuditLine($"CONFIRM-REFUSED  ticket {r.TicketId} on {computer.Name} ({ip}): unknown, used, expired or for another computer");
             return new CentralResponse { Error = "The auth server did not issue this ticket for this computer (or it was already used)." };
         }
-        ComputerStore.Update(paths, store =>
-        {
-            if (store.Computers.FirstOrDefault(c => c.Same(computer.Name, computer.MachineGuid)) is { } record)
-            {
-                record.LastSeenUtc = DateTime.UtcNow;
-                record.LastAddress = AuthData.Display(ip);
-            }
-            return 0;
-        });
+        Seen(computer, ip);
         AuditLine($"LOGIN  user '{payload.User}' from {payload.ClientAddress} to {computer.Name} ({ip})");
         return new CentralResponse { Ok = true, User = payload.User, MachineName = computer.Name };
     }
@@ -499,15 +703,15 @@ public sealed partial class CentralAuthService(AuthPaths paths)
     /// The certificate names only this computer: its name and the address the auth server sees it on.
     /// Addresses the computer claims are not used, so it cannot obtain a certificate for someone else's address.
     /// </summary>
-    private (X509Certificate2 Certificate, string Address) Issue(string name, string machineGuid, string publicKeyBase64, IPAddress ip)
+    private (X509Certificate2 Certificate, string Address) Issue(AuthState state, string name, string publicKeyBase64, IPAddress ip)
     {
         var publicKey = PublicKey.CreateFromSubjectPublicKeyInfo(Convert.FromBase64String(publicKeyBase64), out _);
 
         // An address another registered computer used recently stays out of the certificate (DHCP reuse, or
         // someone taking the address of a computer that is off): viewers must not trust a stranger at that address.
         string address = AuthData.Display(ip);
-        var holder = ComputerStore.Load(paths).Computers.FirstOrDefault(c =>
-            !c.Revoked && !c.Same(name, machineGuid) && c.CertificateAddress == address &&
+        var holder = state.Computers.FirstOrDefault(c =>
+            !c.Revoked && !string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase) && c.CertificateAddress == address &&
             c.LastSeenUtc > DateTime.UtcNow - CentralProtocol.ComputerCertificateLifetime - TimeSpan.FromDays(1));
         IPAddress[] ips = holder is null ? [ip] : [];
         if (holder is not null)
@@ -531,12 +735,13 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         {
             if (_creds is null || DateTime.UtcNow - _credsCheckedUtc > TimeSpan.FromMinutes(1))
             {
-                // The TLS certificate lives only in memory: issued from the unlocked CA, re-issued when addresses change.
+                // The CA key stays in memory. Windows TLS insists on a key file for the server's own certificate, and a crash
+                // or power cut can leave that file behind - so this certificate is good for one day only.
                 var ca = _caKey ?? throw new InvalidOperationException("The auth server is locked.");
                 var (dns, ips) = CertificateManager.CurrentIdentity();
-                if (_creds is null || _creds.ServerCertificate.NotAfter < DateTime.Now.AddDays(30) || !CertificateManager.Covers(_creds.ServerCertificate, dns, ips))
+                if (_creds is null || _creds.ServerCertificate.NotAfter < DateTime.Now.AddHours(12) || !CertificateManager.Covers(_creds.ServerCertificate, dns, ips))
                 {
-                    using var fresh = CertificateManager.IssueServerCertificate(ca, dns, ips, Tickets.AuthServerEkuOid);
+                    using var fresh = CertificateManager.IssueServerCertificate(ca, dns, ips, Tickets.AuthServerEkuOid, TimeSpan.FromDays(1));
                     var leaf = new X509Certificate2(fresh.Export(X509ContentType.Pkcs12), (string?)null, X509KeyStorageFlags.Exportable);
                     _creds = new ServerCredentials(leaf, _ca!, SslStreamCertificateContext.Create(leaf, [_ca!], offline: true));
                 }

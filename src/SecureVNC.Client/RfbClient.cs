@@ -7,6 +7,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using SecureVNC.Shared.Central;
+using SecureVNC.Shared.Hosting;
 using SecureVNC.Shared.Protocol;
 
 namespace SecureVNC.Client;
@@ -82,10 +83,7 @@ public sealed class RfbClient : IDisposable
 
     private void DoConnect(ConnectOptions o, TrustStore trust, TrustPrompt prompt)
     {
-        _tcp = new TcpClient();
-        var connect = _tcp.ConnectAsync(o.Host, o.Port);
-        if (!connect.Wait(TimeSpan.FromSeconds(8))) throw new TimeoutException($"No answer from {o.Host}:{o.Port}.");
-        connect.GetAwaiter().GetResult();
+        _tcp = NetworkInfo.Connect(o.Host, o.Port, TimeSpan.FromSeconds(8));
         _tcp.NoDelay = true;
         var ns = _tcp.GetStream();
         ns.ReadTimeout = 30_000;
@@ -122,7 +120,7 @@ public sealed class RfbClient : IDisposable
 
         uint caLen = _r.U32();
         if (caLen is 0 or > 65536) throw new ProtocolException("Bad CA certificate from server.");
-        using var presentedCa = new X509Certificate2(_r.ReadBytes((int)caLen));
+        using var presentedCa = CertificateManager.FromUntrusted(_r.ReadBytes((int)caLen));
         string computerName = "", authServer = "";
         byte[] nonce = [];
         if (useTicket)
@@ -190,8 +188,17 @@ public sealed class RfbClient : IDisposable
 
         var known = trust.CaForHost(host);
         if (known is not null && TrustStore.ChainsTo(leaf, [known])) return known;
-        if (known is null && trust.Imported().FirstOrDefault(ca => TrustStore.ChainsTo(leaf, [ca])) is { } imported)
+        var imported = known is null ? trust.Imported().FirstOrDefault(ca => TrustStore.ChainsTo(leaf, [ca])) : null;
+        if (imported is not null)
         {
+            // An imported CA of a single computer is enough only for that computer, by its name. For an address, or any
+            // other name, the user decides: that computer could have issued a certificate for anything.
+            var name = Tickets.MyRegisteredName(leaf);
+            bool asked = !CertificateManager.IsOrganizationCa(imported);
+            if (asked && CertificateManager.MayVouchFor(imported, name)
+                      && (host.Equals(name, StringComparison.OrdinalIgnoreCase) || host.StartsWith(name + ".", StringComparison.OrdinalIgnoreCase))) asked = false;
+            if (asked && !prompt(imported, caChanged: false))
+                throw new OperationCanceledException("Connection cancelled: the server certificate was not trusted.");
             trust.TrustHost(host, imported);
             return imported;
         }
@@ -213,7 +220,7 @@ public sealed class RfbClient : IDisposable
     public string LoginMethod { get; private set; } = "";
 
     /// <summary>The organization CA of an auth server, as opposed to one computer's own CA.</summary>
-    private static bool IsOrganizationCa(X509Certificate2 ca) => ca.Subject.Contains("SecureVNC Organization CA");
+    private static bool IsOrganizationCa(X509Certificate2 ca) => CertificateManager.IsOrganizationCa(ca);
 
     public void Start()
     {
@@ -421,6 +428,7 @@ public sealed class RfbClient : IDisposable
     /// <summary>JPEG rectangle -> 32bpp pixels in <c>_pixels</c> (size must match the rectangle).</summary>
     private void DecodeJpeg(int length, int w, int h)
     {
+        if (!JpegCheck.IsJpegOfSize(_compressed.AsSpan(0, length), w, h)) throw new ProtocolException("Picture data is not a JPEG of the announced size.");
         using var ms = new MemoryStream(_compressed, 0, length);
         using var img = new Bitmap(ms);
         if (img.Width != w || img.Height != h) throw new ProtocolException("JPEG size does not match the rectangle.");

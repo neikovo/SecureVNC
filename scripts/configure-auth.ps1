@@ -20,6 +20,10 @@ if ($Remove) {
     exit 0
 }
 
+# These programs run as SYSTEM: only administrators may be able to change them.
+if (-not $PSScriptRoot.StartsWith($env:ProgramFiles + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "SecureVNC must be installed under $env:ProgramFiles, not in $PSScriptRoot."
+}
 & $exe --init | Out-Host
 if ($LASTEXITCODE) { throw "SecureVNC.AuthServer --init failed ($LASTEXITCODE)" }
 

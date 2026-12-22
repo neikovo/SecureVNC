@@ -13,7 +13,7 @@ internal sealed class MainForm : ManagerForm
     private readonly Label _central = new() { AutoSize = true, MaximumSize = new Size(ContentWidth, 0) };
     private readonly Button _join = new() { Text = "Join auth server...", AutoSize = true, Padding = new Padding(4, 1, 4, 1) };
     private readonly Button _leave = new() { Text = "Leave auth server", AutoSize = true, Padding = new Padding(4, 1, 4, 1) };
-    private readonly UsersPanel _users = new();
+    private readonly UsersPanel _users = new(new LocalUserAdmin());
     private readonly FlowLayoutPanel _usersGroup;
 
     public MainForm(bool firstRun, string? user)

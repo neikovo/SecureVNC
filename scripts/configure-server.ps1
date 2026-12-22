@@ -43,6 +43,10 @@ if ($Remove) {
     exit 0
 }
 
+# These programs run as SYSTEM: only administrators may be able to change them.
+if (-not $PSScriptRoot.StartsWith($env:ProgramFiles + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "SecureVNC must be installed under $env:ProgramFiles, not in $PSScriptRoot."
+}
 $admin = Join-Path $PSScriptRoot 'SecureVNC.Admin.exe'
 $server = Join-Path $PSScriptRoot 'SecureVNC.Server.exe'
 $serviceExe = Join-Path $PSScriptRoot 'SecureVNC.Service.exe'

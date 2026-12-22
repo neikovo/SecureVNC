@@ -27,7 +27,58 @@ public static class NetworkInfo
             .ToList();
     }
 
-    /// <summary>Shows ::ffff:192.168.1.5 (dual-mode socket) as 192.168.1.5.</summary>
+    /// <summary>
+    /// Shows ::ffff:192.168.1.5 (dual-mode socket) as 192.168.1.5, and fe80::1%12 without the interface number, which
+    /// means something else on every computer.
+    /// </summary>
     public static string Display(IPAddress address) =>
-        (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString();
+        (address.IsIPv4MappedToIPv6 ? address.MapToIPv4()
+            : address.AddressFamily == AddressFamily.InterNetworkV6 ? new IPAddress(address.GetAddressBytes()) : address).ToString();
+
+    /// <summary>
+    /// Connects by name or address, IPv4 first. A ticket names the viewer's address, so the computer and the auth server
+    /// should see the same one; a name often has both an IPv4 and an IPv6 address.
+    /// </summary>
+    public static TcpClient Connect(string host, int port, TimeSpan timeout)
+    {
+        var until = DateTime.UtcNow + timeout;
+        IPAddress[] addresses;
+        if (IPAddress.TryParse(host, out var literal)) addresses = [literal];
+        else
+        {
+            var lookup = Dns.GetHostAddressesAsync(host);
+            if (!Wait(lookup, until)) throw new TimeoutException($"The name {host} was not found in time.");
+            addresses = lookup.Result.OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1).ToArray();
+        }
+
+        Exception? last = null;
+        foreach (var address in addresses)
+        {
+            var tcp = new TcpClient(address.AddressFamily);
+            try
+            {
+                if (Wait(tcp.ConnectAsync(address, port), until)) return tcp;
+                last = new TimeoutException($"No answer from {host}:{port}.");
+            }
+            catch (SocketException ex)
+            {
+                last = ex;
+            }
+            tcp.Dispose();
+        }
+        throw last ?? new SocketException((int)SocketError.HostNotFound);
+    }
+
+    private static bool Wait(Task task, DateTime until)
+    {
+        var left = until - DateTime.UtcNow;
+        if (left < TimeSpan.FromMilliseconds(250)) left = TimeSpan.FromMilliseconds(250);
+        if (Task.WhenAny(task, Task.Delay(left)).GetAwaiter().GetResult() != task)
+        {
+            _ = task.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);   // abandoned
+            return false;
+        }
+        task.GetAwaiter().GetResult();
+        return true;
+    }
 }

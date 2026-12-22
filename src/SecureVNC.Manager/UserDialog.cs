@@ -11,6 +11,7 @@ internal enum UserDialogMode { Add, NewAuthenticator, Password }
 internal sealed class UserDialog : Form
 {
     private readonly UserDialogMode _mode;
+    private readonly IUserAdmin _users;
     private readonly string? _existingName;
     private readonly byte[]? _secret;
     private readonly TextBox _name = new() { Width = 260 };
@@ -19,8 +20,9 @@ internal sealed class UserDialog : Form
     private readonly TextBox _code = new() { Width = 120, MaxLength = 7, Font = new Font("Consolas", 14f) };
     private readonly Label _error = new() { AutoSize = true, ForeColor = Color.Firebrick, MaximumSize = new Size(560, 0) };
 
-    public UserDialog(UserDialogMode mode, string? existingName = null, string? intro = null)
+    public UserDialog(IUserAdmin users, UserDialogMode mode, string? existingName = null, string? intro = null)
     {
+        _users = users;
         _mode = mode;
         _existingName = existingName;
         Text = mode switch
@@ -119,13 +121,12 @@ internal sealed class UserDialog : Form
         try
         {
             _error.Text = "";
-            var store = UserStore.Load();
             string name = _mode == UserDialogMode.Add ? _name.Text.Trim() : _existingName!;
 
             if (_mode == UserDialogMode.Add)
             {
                 if (!UserStore.IsValidName(name)) { Fail("User name: " + UserStore.NameRules, _name); return; }
-                if (store.Find(name) is not null) { Fail($"User '{name}' already exists.", _name); return; }
+                if (_users.List().Any(u => string.Equals(u.Name, name, StringComparison.OrdinalIgnoreCase))) { Fail($"User '{name}' already exists.", _name); return; }
             }
             if (_mode is UserDialogMode.Add or UserDialogMode.Password)
             {
@@ -146,25 +147,10 @@ internal sealed class UserDialog : Form
 
             switch (_mode)
             {
-                case UserDialogMode.Add:
-                    store.Users.Add(UserStore.CreateRecord(name, _password.Text, _secret!, step));
-                    break;
-                case UserDialogMode.NewAuthenticator:
-                {
-                    var u = store.Find(name) ?? throw new InvalidOperationException($"User '{name}' no longer exists.");
-                    var fresh = UserStore.CreateRecord(name, "unused-placeholder", _secret!, step);
-                    u.TotpSecret = fresh.TotpSecret;
-                    u.LastTotpStep = step;
-                    break;
-                }
-                case UserDialogMode.Password:
-                {
-                    var u = store.Find(name) ?? throw new InvalidOperationException($"User '{name}' no longer exists.");
-                    u.PasswordHash = PasswordHasher.Hash(_password.Text);
-                    break;
-                }
+                case UserDialogMode.Add: _users.Add(name, _password.Text, _secret!, step); break;
+                case UserDialogMode.NewAuthenticator: _users.SetSecret(name, _secret!, step); break;
+                case UserDialogMode.Password: _users.SetPassword(name, _password.Text); break;
             }
-            store.Save();
             Log.Info($"Manager: {_mode} for user '{name}'");
             CreatedName = name;
             DialogResult = DialogResult.OK;

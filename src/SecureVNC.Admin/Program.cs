@@ -108,17 +108,23 @@ internal static class Program
         return 0;
     }
 
+    private static UserRecord Known(UserStore store, string name) =>
+        store.Find(name) ?? throw new InvalidOperationException($"No user '{name}'.");
+
     private static int UserAdd(string name)
     {
         RequireInit();
         if (!UserStore.IsValidName(name)) throw new ArgumentException("User name: " + UserStore.NameRules);
-        var store = UserStore.Load();
-        if (store.Find(name) is not null) throw new InvalidOperationException($"User '{name}' already exists.");
+        if (UserStore.Load().Find(name) is not null) throw new InvalidOperationException($"User '{name}' already exists.");
 
         var password = ReadNewPassword();
         var (secret, step) = EnrollTotp(name);
-        store.Users.Add(UserStore.CreateRecord(name, password, secret, step));
-        store.Save();
+        var record = UserStore.CreateRecord(name, password, secret, step);
+        UserStore.Update(s =>
+        {
+            if (s.Find(name) is not null) throw new InvalidOperationException($"User '{name}' already exists.");
+            s.Users.Add(record);
+        });
         Console.WriteLine($"User '{name}' created.");
         return 0;
     }
@@ -135,24 +141,22 @@ internal static class Program
     private static int UserRemove(string name)
     {
         RequireInit();
-        var store = UserStore.Load();
-        var u = store.Find(name) ?? throw new InvalidOperationException($"No user '{name}'.");
-        store.Users.Remove(u);
-        store.Save();
-        Console.WriteLine($"User '{u.Name}' removed.");
+        UserStore.Update(s => s.Users.Remove(Known(s, name)));
+        Console.WriteLine($"User '{name}' removed.");
         return 0;
     }
 
     private static int UserResetMfa(string name)
     {
         RequireInit();
-        var store = UserStore.Load();
-        var u = store.Find(name) ?? throw new InvalidOperationException($"No user '{name}'.");
+        var u = Known(UserStore.Load(), name);
         var (secret, step) = EnrollTotp(u.Name);
         var fresh = UserStore.CreateRecord(u.Name, "unused", secret, step);
-        u.TotpSecret = fresh.TotpSecret;
-        u.LastTotpStep = step;
-        store.Save();
+        UserStore.Update(s =>
+        {
+            var current = Known(s, name);
+            (current.TotpSecret, current.LastTotpStep) = (fresh.TotpSecret, step);
+        });
         Console.WriteLine($"New authenticator secret saved for '{u.Name}'. The old one no longer works.");
         return 0;
     }
@@ -160,10 +164,9 @@ internal static class Program
     private static int UserPasswd(string name)
     {
         RequireInit();
-        var store = UserStore.Load();
-        var u = store.Find(name) ?? throw new InvalidOperationException($"No user '{name}'.");
-        u.PasswordHash = PasswordHasher.Hash(ReadNewPassword());
-        store.Save();
+        Known(UserStore.Load(), name);
+        var hash = PasswordHasher.Hash(ReadNewPassword());
+        UserStore.Update(s => Known(s, name).PasswordHash = hash);
         Console.WriteLine("Password changed.");
         return 0;
     }

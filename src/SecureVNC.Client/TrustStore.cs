@@ -1,3 +1,5 @@
+using SecureVNC.Shared.Help;
+using SecureVNC.Shared.Hosting;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -47,12 +49,11 @@ public sealed class TrustStore
         new(ImportedCas.Select(b => new X509Certificate2(Convert.FromBase64String(b))).ToArray());
 
     /// <summary>Every CA this viewer trusts: pinned for a host, or imported.</summary>
-    public X509Certificate2Collection AllTrusted()
-    {
-        var all = new X509Certificate2Collection();
-        foreach (var b64 in Hosts.Values.Concat(ImportedCas).Distinct()) all.Add(new X509Certificate2(Convert.FromBase64String(b64)));
-        return all;
-    }
+    public List<TrustedCa> AllTrusted() =>
+        Hosts.Values.Concat(ImportedCas).Distinct()
+            .Select(b64 => new TrustedCa(new X509Certificate2(Convert.FromBase64String(b64)),
+                Hosts.Where(h => h.Value == b64).Select(h => h.Key).ToList()))
+            .ToList();
 
     public void TrustHost(string host, X509Certificate2 ca)
     {
@@ -60,13 +61,17 @@ public sealed class TrustStore
         Save();
     }
 
-    public void Import(string cerPath)
+    /// <summary>Returns what the imported CA is trusted for, to show to the user.</summary>
+    public string Import(string cerPath)
     {
-        var ca = new X509Certificate2(cerPath);
+        using var ca = CertificateManager.FromUntrusted(File.ReadAllBytes(cerPath));
         if (!IsCa(ca)) throw new InvalidOperationException("This file is not a CA certificate.");
         var b64 = Convert.ToBase64String(ca.RawData);
         if (!ImportedCas.Contains(b64)) ImportedCas.Add(b64);
         Save();
+        return CertificateManager.IsOrganizationCa(ca)
+            ? "Trusted for every computer of this auth server."
+            : $"Trusted only for the computer in its name: {ca.GetNameInfo(X509NameType.SimpleName, forIssuer: false)}.";
     }
 
     public static bool IsCa(X509Certificate2 cert) =>

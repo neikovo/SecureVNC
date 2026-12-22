@@ -8,20 +8,23 @@ namespace SecureVNC.Manager;
 internal sealed class AuthMainForm : ManagerForm
 {
     private readonly AuthPaths _paths;
+    private readonly AuthConnection _server;
     private readonly Label _connect = new() { AutoSize = true, MaximumSize = new Size(ContentWidth, 0) };
     private readonly TextBox _fingerprint = ReadOnlyBox(2);
     private readonly TextBox _joinKey = ReadOnlyBox(1);
-    private readonly UsersPanel _admins = new();
+    private readonly UsersPanel _admins;
     private readonly ListView _computers = new() { View = View.Details, FullRowSelect = true, MultiSelect = false, Width = 615, Height = 200, HideSelection = false };
     private readonly ListBox _audit = new() { Width = 615, Height = 220, Font = new Font("Consolas", 8.5f), HorizontalScrollbar = true };
     private readonly CheckBox _approval = new() { Text = "New computers need my approval before they can log anyone in", AutoSize = true };
-    private bool _keyShown;
+    private bool _keyShown, _refreshing;
     private readonly Label _vault = new() { AutoSize = true, MaximumSize = new Size(ContentWidth, 0) };
 
-    public AuthMainForm(AuthPaths paths, bool firstRun, string? user)
+    public AuthMainForm(AuthPaths paths, AuthConnection connection, bool firstRun, string? user)
         : base(user is null ? "SecureVNC Auth Console" : $"SecureVNC Auth Console - {user}", "SecureVNCAuth")
     {
         _paths = paths;
+        _server = connection;
+        _admins = new UsersPanel(connection);
 
         var server = Group("Auth server");
         server.Controls.Add(ServiceLabel);
@@ -66,27 +69,24 @@ internal sealed class AuthMainForm : ManagerForm
             AutoSize = true, MaximumSize = new Size(ContentWidth, 0),
         }, _admins);
 
-        _computers.Columns.Add("Name", 160);
+        _computers.Columns.Add("Name", 150);
         _computers.Columns.Add("Address", 115);
         _computers.Columns.Add("Last seen", 130);
-        _computers.Columns.Add("Joined", 100);
-        _computers.Columns.Add("Status", 95);
+        _computers.Columns.Add("Joined", 90);
+        _computers.Columns.Add("Status", 110);
         Page("Computers", _approval, _computers, Buttons(
             ("Block", () => SetBlocked(true)),
             ("Approve / allow", () => SetBlocked(false)),
-            ("Delete entry", DeleteComputer),
+            ("Allow re-join", AllowRejoin),
+            ("Delete", DeleteComputer),
             ("Refresh", RefreshAll)));
 
         Page("Audit", _audit, Buttons(("Refresh", RefreshAll)));
         Group("Manage").Controls.Add(tabs);
 
-        _approval.Checked = AuthConfig.Load(_paths).RequireApproval;
         _approval.CheckedChanged += (_, _) =>
         {
-            var config = AuthConfig.Load(_paths);
-            config.RequireApproval = _approval.Checked;
-            config.Save(_paths);
-            AuthData.Audit(_paths, $"APPROVAL {(config.RequireApproval ? "required" : "not required")} for new computers (Auth Console)");
+            if (!_refreshing) _server.Send("approval", r => r.Flag = _approval.Checked);
         };
         RefreshAll();
         if (firstRun && _admins.Count == 0)
@@ -108,7 +108,7 @@ internal sealed class AuthMainForm : ManagerForm
         _connect.Text = $"Computers connect to: {Environment.MachineName} or {string.Join(", ", NetworkInfo.LanAddresses())}   port {config.Port}";
         _fingerprint.Text = AuthData.CaFingerprint(_paths);
         _joinKey.Text = _keyShown ? ReadJoinKey() : "•••• - •••• - •••• - •••• - •••• - ••••";
-        var state = AuthPipe.State();
+        var state = AuthPipe.Status()?.State;
         _vault.Text = state switch
         {
             "unlocked" => "Master password: entered - the auth server is unlocked and serving the network.",
@@ -117,27 +117,31 @@ internal sealed class AuthMainForm : ManagerForm
             _ => "No master password set.",
         };
         _vault.ForeColor = state == "unlocked" ? Color.DarkGreen : Color.Firebrick;
-        _admins.Reload();
 
         _computers.Items.Clear();
-        foreach (var c in ComputerStore.Load(_paths).Computers.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase))
+        if (state == "unlocked")
         {
-            _computers.Items.Add(new ListViewItem([
-                c.Name, c.LastAddress, c.LastSeenUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm"),
-                c.JoinedUtc.ToLocalTime().ToString("yyyy-MM-dd"), c.Revoked ? "BLOCKED" : c.Pending ? "WAITING" : "allowed",
-            ]) { Tag = c, ForeColor = c.Revoked ? Color.Firebrick : c.Pending ? Color.DarkOrange : SystemColors.WindowText });
+            _admins.Reload();
+            var list = _server.Send("list");
+            _refreshing = true;
+            _approval.Checked = list.RequireApproval;
+            _refreshing = false;
+            foreach (var c in (list.Computers ?? []).OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                bool asks = c.RejoinRequestedUtc > DateTime.UtcNow.AddDays(-7);
+                _computers.Items.Add(new ListViewItem([
+                    c.Name, c.LastAddress, c.LastSeenUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm"),
+                    c.JoinedUtc.ToLocalTime().ToString("yyyy-MM-dd"),
+                    c.Revoked ? "BLOCKED" : c.Pending ? "WAITING" : asks ? "RE-JOIN?" : "allowed",
+                ]) { Tag = c, ForeColor = c.Revoked ? Color.Firebrick : c.Pending || asks ? Color.DarkOrange : SystemColors.WindowText });
+            }
         }
 
         _audit.Items.Clear();
         foreach (var line in AuthData.RecentAudit(_paths, 300)) _audit.Items.Add(line);
     }
 
-    /// <summary>The join key is sealed: only the unlocked service can read it.</summary>
-    private string ReadJoinKey()
-    {
-        var r = AuthPipe.Send(new AuthPipeRequest { Op = "joinkey" });
-        return r.Ok ? r.JoinKey! : throw new InvalidOperationException(r.Error ?? "The auth server is locked.");
-    }
+    private string ReadJoinKey() => _server.Send("joinkey").JoinKey!;
 
     private void LockNow()
     {
@@ -151,12 +155,12 @@ internal sealed class AuthMainForm : ManagerForm
     {
         using var dlg = new MasterPasswordDialog(MasterPasswordMode.Change, (oldPassword, newPassword) =>
         {
-            Vault.ChangePassword(_paths, oldPassword, newPassword);
-            AuthData.Audit(_paths, "MASTER-PASSWORD changed in the Auth Console");
+            _server.Send("changemaster", r => (r.Password, r.NewPassword) = (oldPassword, newPassword));
             return null;
         });
         if (dlg.ShowDialog(this) == DialogResult.OK)
-            MessageBox.Show(this, "Master password changed. Keep the new one in a safe place.", "SecureVNC", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, "Master password changed and the data encrypted with a new key. Keep the new password in a safe place.\n\n" +
+                                  "Backups made before still open with the OLD password: delete them.", "SecureVNC", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private void ToggleKey()
@@ -171,8 +175,7 @@ internal sealed class AuthMainForm : ManagerForm
                 "Create a new join key? The old one stops working at once: computers already joined keep working, but new " +
                 "computers and clones made from an image with the old key cannot join until they get the new one.",
                 "SecureVNC", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-        AuthData.SetJoinKey(_paths, CentralProtocol.NewJoinKey());
-        AuthData.Audit(_paths, "JOIN-KEY changed in the Auth Console");
+        _server.Send("newjoinkey");
         _keyShown = true;
         RefreshAll();
     }
@@ -187,23 +190,24 @@ internal sealed class AuthMainForm : ManagerForm
         return (ComputerRecord)_computers.SelectedItems[0].Tag!;
     }
 
-    private static bool Same(ComputerRecord a, ComputerRecord b) =>
-        string.Equals(a.Name, b.Name, StringComparison.OrdinalIgnoreCase) &&
-        string.Equals(a.MachineGuid, b.MachineGuid, StringComparison.OrdinalIgnoreCase);
-
     private void SetBlocked(bool blocked)
     {
         if (SelectedComputer() is not { } c) return;
-        ComputerStore.Update(_paths, s =>
-        {
-            foreach (var r in s.Computers.Where(r => Same(r, c)))
-            {
-                r.Revoked = blocked;
-                if (!blocked) r.Pending = false;   // approving a waiting computer
-            }
-            return 0;
-        });
-        AuthData.Audit(_paths, $"{(blocked ? "BLOCKED" : "ALLOWED")}  computer {c.Name} in the Auth Console");
+        _server.Send(blocked ? "block" : "allow", r => r.Computer = c.Name);
+        RefreshAll();
+    }
+
+    private void AllowRejoin()
+    {
+        if (SelectedComputer() is not { } c) return;
+        var asked = c.RejoinRequestedUtc == default
+            ? "Nobody has asked to re-join under this name yet."
+            : $"Asked {c.RejoinRequestedUtc.ToLocalTime():yyyy-MM-dd HH:mm} from {c.RejoinRequestedFrom}.";
+        if (MessageBox.Show(this,
+                $"Let a computer join again as {c.Name} within the next 15 minutes?\n\n{asked}\n\n" +
+                $"Do this only when {c.Name} was really reinstalled. Whoever joins under this name replaces it, and administrators will trust that computer.",
+                "SecureVNC", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        _server.Send("allowrejoin", r => r.Computer = c.Name);
         RefreshAll();
     }
 
@@ -211,10 +215,9 @@ internal sealed class AuthMainForm : ManagerForm
     {
         if (SelectedComputer() is not { } c) return;
         if (MessageBox.Show(this,
-                $"Delete {c.Name}? It can no longer log anyone in. If it still has the join key (or is cloned again), it can join again; " +
-                "use Block to keep it out.", "SecureVNC", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-        ComputerStore.Update(_paths, s => s.Computers.RemoveAll(r => Same(r, c)));
-        AuthData.Audit(_paths, $"DELETED  computer {c.Name} in the Auth Console");
+                $"Delete {c.Name}? It can no longer log anyone in, and the name is free: any computer with the join key can then join as {c.Name}. " +
+                "Use Block to keep it out.", "SecureVNC", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+        _server.Send("delete", r => r.Computer = c.Name);
         RefreshAll();
     }
 }

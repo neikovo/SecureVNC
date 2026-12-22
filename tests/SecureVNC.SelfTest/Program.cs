@@ -1,4 +1,5 @@
 using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using SecureVNC.Client;
 using SecureVNC.AuthServer;
@@ -10,6 +11,13 @@ using SecureVNC.Shared.Security;
 
 // End-to-end self-test: real server + real client on loopback, temporary data folder.
 // Does not inject any input, so it never touches the mouse or keyboard.
+
+if (args.Length == 2 && args[0] == "--child-users")   // second process of the "two programs change users.json" test
+{
+    ServerPaths.UseDataDir(args[1]);
+    for (int i = 0; i < 60; i++) UserStore.Update(s => s.Users.Add(new UserRecord { Name = $"child-{i}" }));
+    return 0;
+}
 
 Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);   // same as the real server
 int failures = 0;
@@ -205,7 +213,6 @@ using (var probe = new System.Net.Sockets.TcpClient())
     ssl.ReadExactly(v);
     alive = Encoding.ASCII.GetString(v) == "RFB 003.008\n";
 }
-fuzzServer.Stop();
 Check(alive && fuzzServer.Sessions.Count == 0,
     $"attack test: {fuzzRuns} malformed/hostile handshakes, server still answers ({fuzzWatch.Elapsed.TotalSeconds:F1} s; {string.Join(", ", fuzzOutcomes.Select(kv => $"{kv.Key} {kv.Value}"))})");
 
@@ -243,28 +250,63 @@ Check(err is AuthenticationException && err.Message.Contains("Too many"), $"lock
 server.Stop();
 Thread.Sleep(300);
 
+// Third audit: a connection that sends one byte now and then must not keep its place. Runs while the other tests go on.
+(Func<string?> Result, Thread Worker) SlowConnection(int port, int limitSeconds)
+{
+    string? result = null;
+    var worker = new Thread(() =>
+    {
+        using var slow = new System.Net.Sockets.TcpClient();
+        slow.Connect("127.0.0.1", port);
+        var hello = new byte[] { 0x16, 3, 1, 2, 0, 1, 0, 1, 0xfc, 3, 3 };   // start of a real TLS hello, then zeros
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; watch.Elapsed.TotalSeconds < limitSeconds + 8; i++)
+        {
+            try
+            {
+                slow.GetStream().Write([i < hello.Length ? hello[i] : (byte)0]);
+                if (slow.Client.Poll(500_000, System.Net.Sockets.SelectMode.SelectRead) && slow.Available == 0) break;
+            }
+            catch (IOException) { break; }
+        }
+        result = $"{watch.Elapsed.TotalSeconds:F0}";
+    });
+    worker.Start();
+    return (() => result, worker);
+}
+var slowComputer = SlowConnection(15903, 10);
+
 // ===== Central mode: SecureVNC Auth Server decides, the computer only asks =====
 var authPaths = new AuthPaths(Path.Combine(temp, "auth"));
 const string master = "correct horse master battery";
-AuthData.Initialize(authPaths, master, _ => { });
+AuthData.Prepare(authPaths);
 var authConfig = AuthConfig.Load(authPaths);
 authConfig.Port = 15902;
 authConfig.Save(authPaths);
-UserStore.SealSecret = secret => Vault.SealToText(authPaths, secret);   // as the Auth Console does
 var adminSecret = Totp.NewSecret();
-var admins = UserStore.Load(authPaths.UsersFile);
-admins.Users.Add(UserStore.CreateRecord("central", password, adminSecret, acceptedStep: 0));
 var adminSecret2 = Totp.NewSecret();
-admins.Users.Add(UserStore.CreateRecord("central2", password, adminSecret2, acceptedStep: 0));
-admins.Save();
-UserStore.SealSecret = secret => Convert.ToBase64String(Dpapi.Protect(secret));   // computers keep using DPAPI
-
-// ----- Master password: everything secret on the auth server is sealed -----
-Check(UserStore.Load(authPaths.UsersFile).Users.All(u => Vault.IsSealedText(u.TotpSecret))
-      && !File.Exists(authPaths.LegacyCaKeyFile) && !File.Exists(authPaths.LegacyJoinKeyFile) && !File.Exists(authPaths.LegacyTlsCertFile)
-      && Try(() => AuthData.OpenCa(authPaths)) is not null,
-    "auth server secrets sealed: CA key and authenticator secrets unreadable without the master password");
+// A code works once, so each console login of this test has its own administrator.
+var consoleSecrets = Enumerable.Range(0, 3).Select(_ => Totp.NewSecret()).ToArray();
 var auth = new CentralAuthService(authPaths);
+auth.Start("127.0.0.1", unlockPipe: false);
+string? session = null;
+AuthPipeResponse Console_(string op, Action<AuthPipeRequest>? fill = null)   // what the Auth Console sends
+{
+    var request = new AuthPipeRequest { Op = op, Session = session };
+    fill?.Invoke(request);
+    return auth.HandleConsole(request);
+}
+Check(auth.State == "not-set-up" && Console_("setup", r => r.Password = master).State == "unlocked", "first start: setting the master password unlocks the auth server");
+session = Console_("login").Session;
+foreach (var (name, secretBytes) in new[] { ("central", adminSecret), ("central2", adminSecret2) }.Concat(consoleSecrets.Select((x, i) => ($"console{i}", x))))
+    Console_("adduser", r => (r.User, r.Password, r.Secret, r.Step) = (name, password, Convert.ToBase64String(secretBytes), 0));
+var onDisk = string.Concat(Directory.GetFiles(authPaths.DataDir).Where(f => !f.EndsWith("ca.cer")).Select(File.ReadAllText));
+Check(Console_("list").Users!.Count == 5 && !onDisk.Contains("central") && !onDisk.Contains(Convert.ToBase64String(adminSecret))
+      && Directory.GetFiles(authPaths.DataDir).Select(Path.GetFileName).Order().SequenceEqual(["auth-config.json", "ca.cer", "vault.json"]),
+    "auth server data is one sealed file: no names, hashes, secrets or keys readable on disk");
+auth.Stop();
+File.Delete(authPaths.CaCertFile);   // only a copy: written again when unlocked
+auth = new CentralAuthService(authPaths);
 auth.Start("127.0.0.1", unlockPipe: false);
 const string authAddress = "127.0.0.1:15902";
 err = Try(() => CentralClient.Join(authAddress, new string('A', 64), "x", _ => { }));
@@ -273,7 +315,13 @@ err = Try(() => auth.Unlock("this is not the master password"));
 Check(err is not null && auth.State == "locked", $"wrong master password refused ({err?.Message})");
 auth.Unlock(master);
 Check(auth.State == "unlocked", "master password unlocks the auth server");
-string fingerprint = AuthData.CaFingerprint(authPaths), joinKey = AuthData.ReadJoinKey(authPaths);
+string fingerprint = AuthData.CaFingerprint(authPaths);
+Check(!Console_("joinkey").Ok && !Console_("list").Ok, "after a restart the console must log in again before it gets or changes anything");
+string? ConsoleLogin(int i) => Console_("login", r => (r.User, r.Password, r.Code) = ($"console{i}", password, Totp.Compute(consoleSecrets[i], Totp.CurrentStep(DateTimeOffset.UtcNow)))).Session;
+session = ConsoleLogin(0);
+string joinKey = Console_("joinkey").JoinKey!;
+var slowAuth = SlowConnection(15902, 20);
+ComputerRecord Pc(string name) => Console_("list").Computers!.Single(c => c.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
 
 err = Try(() => CentralClient.Join(authAddress, new string('A', 64), joinKey, _ => { }));
 Check(err is not null, $"join refuses an auth server with another CA fingerprint ({err?.Message})");
@@ -307,23 +355,47 @@ var fake = CentralClient.Request(authAddress, fingerprint, null, new CentralRequ
 using (var fakeCert = new System.Security.Cryptography.X509Certificates.X509Certificate2(Convert.FromBase64String(fake.Certificate ?? "")))
     Check(fake.Ok && CertificateManager.SanAddresses(fakeCert).Count == 0, "address used by another computer is left out of a new certificate");
 
-var approvalConfig = AuthConfig.Load(authPaths);
-approvalConfig.RequireApproval = true;
-approvalConfig.Save(authPaths);
+Console_("approval", r => r.Flag = true);
 var waiting = CentralClient.Request(authAddress, fingerprint, null, new CentralRequest
 {
     Op = "enroll", JoinKey = joinKey, MachineName = "WAIT-PC", MachineGuid = Guid.NewGuid().ToString(), PublicKey = NewPublicKey(),
 });
-Check(waiting.Ok && ComputerStore.Load(authPaths).Computers.Single(c => c.Name == "WAIT-PC").Pending, "with approval required, a new computer waits");
-approvalConfig.RequireApproval = false;
-approvalConfig.Save(authPaths);
+Check(waiting.Ok && Pc("WAIT-PC").Pending, "with approval required, a new computer waits");
+Console_("approval", r => r.Flag = false);
 
-ComputerStore.Update(authPaths, s => s.Computers[0].Revoked = true);
+Console_("block", r => r.Computer = Environment.MachineName);
 err = Try(() => RfbClient.Connect(new ConnectOptions("127.0.0.1", 15901, "central", password, CentralCode(1)), TrustStore.Load(), Trust).Dispose());
 Check(err is AuthenticationException, $"central: blocked computer cannot log anyone in ({err?.Message})");
 err = Try(() => CentralClient.Join(authAddress, fingerprint, joinKey, _ => { }));
 Check(err?.Message.Contains("blocked") == true, $"blocked computer cannot unblock itself by joining again ({err?.Message})");
-ComputerStore.Update(authPaths, s => s.Computers[0].Revoked = false);
+Console_("allow", r => r.Computer = Environment.MachineName);
+
+// ----- Third audit: a registered name is not given away for the join key alone -----
+CentralResponse Enroll(string name, string guid, System.Security.Cryptography.X509Certificates.X509Certificate2? cert = null) =>
+    CentralClient.Request(authAddress, fingerprint, cert, new CentralRequest { Op = "enroll", JoinKey = joinKey, MachineName = name, MachineGuid = guid, PublicKey = NewPublicKey() });
+using (var victimKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256))
+{
+    var victim = CentralClient.Request(authAddress, fingerprint, null, new CentralRequest
+    {
+        Op = "enroll", JoinKey = joinKey, MachineName = "PC-ACCOUNTING", MachineGuid = "image-guid",
+        PublicKey = Convert.ToBase64String(victimKey.ExportSubjectPublicKeyInfo()),
+    });
+    using var plain = CertificateManager.FromUntrusted(Convert.FromBase64String(victim.Certificate!));
+    using var withKey = plain.CopyWithPrivateKey(victimKey);
+    using var victimCert = new System.Security.Cryptography.X509Certificates.X509Certificate2(withKey.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pkcs12));
+    bool VictimWorks() => CentralClient.Request(authAddress, fingerprint, victimCert, new CentralRequest { Op = "ping" }).Ok;
+
+    var thief = Enroll("PC-ACCOUNTING", "image-guid");
+    Check(!thief.Ok && VictimWorks() && Pc("PC-ACCOUNTING").RejoinRequestedUtc != default,
+        $"join key + same machine GUID (plain clone) cannot take a registered name; the real computer keeps working ({thief.Error?[..60]}...)");
+    using (var other = CertificateManager.LoadProtected(ServerPaths.ServerCertFile))
+        Check(!Enroll("PC-ACCOUNTING", "image-guid", other).Ok && VictimWorks(), "another joined computer's certificate does not help either");
+    Check(Enroll("PC-ACCOUNTING-2", "image-guid", victimCert).Ok && VictimWorks(), "a renamed clone joins as a new computer, the original stays");
+    var proven = Enroll("PC-ACCOUNTING", "image-guid", victimCert);
+    Check(proven.Ok && !VictimWorks(), "the computer itself (its certificate as proof) may join again; the old certificate is replaced");
+    Console_("allowrejoin", r => r.Computer = "PC-ACCOUNTING");
+    Check(Enroll("PC-ACCOUNTING", "new-windows").Ok && !Enroll("PC-ACCOUNTING", "new-windows").Ok, "'Allow re-join' lets a reinstalled computer in exactly once");
+}
 
 // ----- Tickets: what a computer accepts -----
 var orgCa = new System.Security.Cryptography.X509Certificates.X509Certificate2(authPaths.CaCertFile);
@@ -390,6 +462,23 @@ Check(err is not null && err.Message.Contains("not reachable"), $"central: auth 
 auth = new CentralAuthService(authPaths);
 auth.Start("127.0.0.1", unlockPipe: false);
 auth.Unlock(master);
+// Off for more than a week: the certificate has expired but still proves who the computer is.
+using (var expiredKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256))
+{
+    using var vaultCopy = Vault.Open(authPaths, master);
+    using var caKey = AuthData.OpenCa(vaultCopy);
+    using var expired = CertificateManager.IssueCertificate(caKey,
+        System.Security.Cryptography.X509Certificates.PublicKey.CreateFromSubjectPublicKeyInfo(expiredKey.ExportSubjectPublicKeyInfo(), out _),
+        "OLD-PC", ["OLD-PC"], [], clientAuth: true, TimeSpan.FromMinutes(5));
+    using var expiredWithKey = expired.CopyWithPrivateKey(expiredKey);
+    using var expiredCert = new System.Security.Cryptography.X509Certificates.X509Certificate2(expiredWithKey.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pkcs12));
+    auth.Lock("test edits the data");
+    vaultCopy.Update(s => s.Computers.Add(new ComputerRecord { Name = "OLD-PC", MachineGuid = "old", Serials = [expired.SerialNumber] }));
+    auth.Unlock(master);
+    var ping = CentralClient.Request(authAddress, fingerprint, expiredCert, new CentralRequest { Op = "ping" });
+    var again = CentralClient.Request(authAddress, fingerprint, expiredCert, new CentralRequest { Op = "enroll", JoinKey = joinKey, MachineName = "OLD-PC", MachineGuid = "old", PublicKey = NewPublicKey() });
+    Check(expiredCert.NotAfter < DateTime.Now && !ping.Ok && again.Ok, $"expired certificate: refused for work, accepted as proof when joining again ({again.Error})");
+}
 File.WriteAllText(ServerPaths.IdentityFile, """{"machineGuid":"00000000-0000-0000-0000-000000000000","machineName":"ORIGINAL-PC"}""");
 bool rejoined = false;
 err = Try(() => rejoined = MachineIdentity.Guard(_ => { }));
@@ -404,9 +493,196 @@ auth.Lock("test");
 err = Try(() => Tickets.RequestTicket(authAddress, orgCa, "central2", password, "000000", myName, nonceA));
 Check(err is not null && auth.State == "locked", $"Lock now: the auth server leaves the network at once ({err?.Message})");
 auth.Unlock(master);
-Vault.ChangePassword(authPaths, master, "a completely new master password");
-Check(Try(() => Vault.Open(authPaths, master).Dispose()) is not null && Try(() => Vault.Open(authPaths, "a completely new master password").Dispose()) is null,
-    "master password change: the old one stops working, the new one opens the vault");
+session = ConsoleLogin(1);
+var stolenDir = new AuthPaths(Path.Combine(temp, "stolen"));
+Directory.CreateDirectory(stolenDir.DataDir);
+File.Copy(Vault.FilePath(authPaths), Vault.FilePath(stolenDir));   // an old backup
+const string master2 = "a completely new master password";
+var change = Console_("changemaster", r => (r.Password, r.NewPassword) = (master, master2));
+Check(change.Ok && Try(() => Vault.Open(authPaths, master).Dispose()) is not null && Try(() => Vault.Open(authPaths, master2).Dispose()) is null,
+    $"master password change: the old one stops working, the new one opens the vault {change.Error}");
+var newState = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Vault.FilePath(authPaths))).RootElement;
+var mixed = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Vault.FilePath(stolenDir)))!;
+mixed["state"] = newState.GetProperty("state").GetString();
+File.WriteAllText(Vault.FilePath(stolenDir), mixed.ToJsonString());
+Check(Try(() => Vault.Open(stolenDir, master).Dispose()) is InvalidDataException, "an old key file with the old password does not open data written after the change");
+
+// Windows administrator edits the file while the server is locked.
+auth.Lock("test");
+var good = File.ReadAllText(Vault.FilePath(authPaths));
+var tamperedVault = System.Text.Json.Nodes.JsonNode.Parse(good)!;
+var stateBytes = Convert.FromBase64String((string)tamperedVault["state"]!);
+stateBytes[^20] ^= 1;
+tamperedVault["state"] = Convert.ToBase64String(stateBytes);
+File.WriteAllText(Vault.FilePath(authPaths), tamperedVault.ToJsonString());
+var planted = new UserStore { Users = { UserStore.CreateRecord("evil", password, Totp.NewSecret(), 0) } };
+File.WriteAllText(authPaths.OldUsersFile, System.Text.Json.JsonSerializer.Serialize(planted, ServerConfig.Json));
+var tamperedUnlock = Console_("unlock", r => r.Password = master2);
+File.WriteAllText(Vault.FilePath(authPaths), good);
+var goodUnlock = Console_("unlock", r => r.Password = master2);
+session = ConsoleLogin(2);
+Check(!tamperedUnlock.Ok && tamperedUnlock.Error!.Contains("changed outside") && goodUnlock.Ok && !File.Exists(authPaths.OldUsersFile)
+      && Console_("list").Users!.All(u => u.Name != "evil"),
+    $"data changed while locked is detected; an account planted next to it is ignored ({tamperedUnlock.Error})");
+
+// Removing administrators.
+foreach (var name in new[] { "central", "central2", "console0", "console1" }) Console_("removeuser", r => r.User = name);
+Check(Console_("list").Users!.Count == 1 && !Console_("removeuser", r => r.User = "console2").Ok,
+    "an administrator can be removed, the last one cannot");
+
+// The organization CA key is never in a Windows key file.
+using (var opened = Vault.Open(authPaths, master2))
+using (var caInMemory = AuthData.OpenCa(opened))
+using (var caPrivate = caInMemory.GetECDsaPrivateKey())
+    Check(caPrivate is System.Security.Cryptography.ECDsaCng { Key.IsEphemeral: true }, "the organization CA key stays in memory (no key file a crash could leave behind)");
+
+// Another program with the name of the service's pipe must not get the master password.
+using (var fakePipe = new System.IO.Pipes.NamedPipeServerStream(AuthPipe.Name, System.IO.Pipes.PipeDirection.InOut, 1, System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous))
+{
+    var received = Task.Run(() => { fakePipe.WaitForConnection(); try { return fakePipe.ReadByte(); } catch (IOException) { return -1; } });
+    err = Try(() => AuthPipe.Send(new AuthPipeRequest { Op = "unlock", Password = master2 }));
+    Check((err is FakeAuthServiceException && received.Wait(3000) && received.Result == -1) || ServerPaths.IsAdministrator(),
+        $"a program posing as the auth service gets nothing ({err?.Message[..70]}...)");
+}
+
+// The real pipe: many requests in a row, and a client that says nothing does not block the console for long.
+if (!ServerPaths.IsAdministrator())
+{
+    var pipePaths = new AuthPaths(Path.Combine(temp, "auth-pipe"));
+    AuthData.Prepare(pipePaths);
+    var pipeConfig = AuthConfig.Load(pipePaths);
+    pipeConfig.Port = 15905;
+    pipeConfig.Save(pipePaths);
+    var pipeService = new CentralAuthService(pipePaths);
+    pipeService.Start("127.0.0.1");
+    var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+    AuthPipeResponse OverPipe(AuthPipeRequest r, int timeout = 5000) => AuthPipe.Send(r, timeout, me);
+    var first = OverPipe(new AuthPipeRequest { Op = "status" });
+    var setup = OverPipe(new AuthPipeRequest { Op = "setup", Password = master });
+    var pipeSession = OverPipe(new AuthPipeRequest { Op = "login" }).Session;
+    int served = Enumerable.Range(0, 30).Count(_ => OverPipe(new AuthPipeRequest { Op = "list", Session = pipeSession }).Ok);
+    var stranger = OverPipe(new AuthPipeRequest { Op = "joinkey", Session = "guess" });
+    using var silent = new System.IO.Pipes.NamedPipeClientStream(".", AuthPipe.Name, System.IO.Pipes.PipeDirection.InOut);
+    silent.Connect(3000);
+    var silentWatch = System.Diagnostics.Stopwatch.StartNew();
+    var afterSilent = OverPipe(new AuthPipeRequest { Op = "status" }, 20_000);
+    Check(first.State == "not-set-up" && setup.State == "unlocked" && served == 30 && !stranger.Ok && afterSilent.Ok && silentWatch.Elapsed.TotalSeconds < 14,
+        $"Auth Console pipe: setup, login, 30 requests; no session, no answer; a silent client is dropped after {silentWatch.Elapsed.TotalSeconds:F0} s");
+    pipeService.Stop();
+}
+
+// Upgrade of 1.4 - 1.6 data (key pair vault, separate sealed files).
+{
+    var v1 = new AuthPaths(Path.Combine(temp, "auth-v1"));
+    Directory.CreateDirectory(v1.DataDir);
+    using var pair = System.Security.Cryptography.ECDiffieHellman.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+    byte[] Gcm(byte[] key, byte[] data, string context)
+    {
+        var o = new byte[28 + data.Length];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(o.AsSpan(0, 12));
+        using var aes = new System.Security.Cryptography.AesGcm(key, 16);
+        aes.Encrypt(o.AsSpan(0, 12), data, o.AsSpan(28), o.AsSpan(12, 16), Encoding.ASCII.GetBytes(context));
+        return o;
+    }
+    byte[] Seal(byte[] data)
+    {
+        using var e = System.Security.Cryptography.ECDiffieHellman.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        var pub = e.ExportSubjectPublicKeyInfo();
+        var k = e.DeriveKeyFromHash(pair.PublicKey, System.Security.Cryptography.HashAlgorithmName.SHA256, Encoding.ASCII.GetBytes("SecureVNC-seal-v1"), null);
+        return [(byte)(pub.Length >> 8), (byte)pub.Length, .. pub, .. Gcm(k, data, "SecureVNC-seal-v1")];
+    }
+    var salt = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+    var kek = System.Security.Cryptography.Rfc2898DeriveBytes.Pbkdf2(Encoding.UTF8.GetBytes(master), salt, 600_000, System.Security.Cryptography.HashAlgorithmName.SHA256, 32);
+    File.WriteAllText(Vault.FilePath(v1), System.Text.Json.JsonSerializer.Serialize(new
+    {
+        v = 1, kdf = "PBKDF2-SHA256", iterations = 600_000, salt = Convert.ToBase64String(salt),
+        publicKey = Convert.ToBase64String(pair.ExportSubjectPublicKeyInfo()),
+        wrappedPrivateKey = Convert.ToBase64String(Gcm(kek, pair.ExportPkcs8PrivateKey(), "SecureVNC-vault-v1")),
+    }));
+    using var v1Ca = CertificateManager.CreateCa("SecureVNC Organization CA (OLD)");
+    File.WriteAllBytes(v1.CaCertFile, v1Ca.RawData);
+    File.WriteAllBytes(v1.OldSealedCaFile, Seal(v1Ca.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pkcs12)));
+    File.WriteAllBytes(v1.OldSealedJoinKeyFile, Seal(Encoding.UTF8.GetBytes("OLD-JOIN-KEY")));
+    var v1Secret = Totp.NewSecret();
+    var record = UserStore.CreateRecord("veteran", password, v1Secret, 0);
+    record.TotpSecret = "sealed:" + Convert.ToBase64String(Seal(v1Secret));
+    File.WriteAllText(v1.OldUsersFile, System.Text.Json.JsonSerializer.Serialize(new UserStore { Users = { record } }, ServerConfig.Json));
+    File.WriteAllText(v1.OldComputersFile, """{"computers":[{"name":"PC-OLD","machineGuid":"g","serials":["AB"],"revoked":true}]}""");
+
+    var wrong = Try(() => AuthData.Open(v1, "not the right password", _ => { }).Dispose());
+    var untouched = File.Exists(v1.OldSealedCaFile);
+    var messages = new List<string>();
+    using (var upgraded = AuthData.Open(v1, master, messages.Add))
+    using (var upgradedCa = AuthData.OpenCa(upgraded))
+        Check(wrong is System.Security.Cryptography.CryptographicException && untouched && Vault.Version(v1) == 2
+              && upgradedCa.Thumbprint == v1Ca.Thumbprint && upgradedCa.HasPrivateKey
+              && upgraded.Read(s => s.JoinKey == "OLD-JOIN-KEY" && s.FindUser("veteran")!.TotpSecret == Convert.ToBase64String(v1Secret) && s.FindComputer("PC-OLD")!.Revoked)
+              && !File.Exists(v1.OldSealedCaFile) && !File.Exists(v1.OldUsersFile) && messages.Any(m => m.Contains("veteran")),
+            "data of 1.4 - 1.6 is taken over (CA, join key, administrators, computers), old files deleted, administrators named in the audit");
+}
+
+// Two programs change users.json at the same time (Manager and the running agent).
+{
+    var both = Path.Combine(temp, "both");
+    Directory.CreateDirectory(both);
+    var keep = ServerPaths.DataDir;
+    ServerPaths.UseDataDir(both);
+    using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!, ["--child-users", both]) { UseShellExecute = false })!;
+    for (int i = 0; i < 60; i++) UserStore.Update(s => s.Users.Add(new UserRecord { Name = $"parent-{i}" }));
+    child.WaitForExit(60_000);
+    int count = UserStore.Load().Users.Count;
+    ServerPaths.UseDataDir(keep);
+    Check(count == 120, $"two processes changing the users at once: nothing lost ({count} of 120)");
+}
+
+// One machine with many IPv6 addresses leaves room for others.
+{
+    var limiter = new ConnectionLimiter(32, 4);
+    int taken = Enumerable.Range(1, 60).Count(i => limiter.TryEnter(System.Net.IPAddress.Parse($"fe80::{i:x}"), _ => { }));
+    Check(taken == 16 && limiter.TryEnter(System.Net.IPAddress.Parse("192.168.1.10"), _ => { }), $"many IPv6 addresses get at most half of the places ({taken} of 32)");
+    Check(NetworkInfo.Display(System.Net.IPAddress.Parse("fe80::1%12")) == "fe80::1", "link-local addresses are compared without the interface number");
+}
+
+// The CA of one computer counts only for that computer.
+using (var caA = CertificateManager.CreateCa("SecureVNC CA PC-A"))
+using (var caAPublic = new System.Security.Cryptography.X509Certificates.X509Certificate2(caA.RawData))
+using (var leafA = CertificateManager.IssueCertificate(caA, System.Security.Cryptography.X509Certificates.PublicKey.CreateFromSubjectPublicKeyInfo(Convert.FromBase64String(NewPublicKey()), out _),
+           "PC-A", ["PC-A"], [System.Net.IPAddress.Parse("192.168.1.50")], false))
+using (var forgedB = CertificateManager.IssueCertificate(caA, System.Security.Cryptography.X509Certificates.PublicKey.CreateFromSubjectPublicKeyInfo(Convert.FromBase64String(NewPublicKey()), out _),
+           "PC-B", ["PC-B"], [], false))
+using (var sneakyB = CertificateManager.IssueCertificate(caA, System.Security.Cryptography.X509Certificates.PublicKey.CreateFromSubjectPublicKeyInfo(Convert.FromBase64String(NewPublicKey()), out _),
+           "PC-A", ["PC-A", "PC-B"], [], false))
+{
+    var caFile = Path.Combine(temp, "pc-a.cer");
+    File.WriteAllBytes(caFile, caA.RawData);
+    int asked = 0;
+    bool Verified(string host, System.Security.Cryptography.X509Certificates.X509Certificate2 leaf)
+    {
+        asked = 0;
+        var trust = new TrustStore();
+        trust.Import(caFile);
+        return Try(() => RfbClient.VerifyServer(host, leaf, caAPublic, trust, (_, _) => { asked++; return false; })) is null;
+    }
+    Check(Verified("PC-A", leafA) && asked == 0, "imported CA of PC-A: PC-A itself is trusted without a question");
+    Check(!Verified("PC-B", forgedB) && asked == 1 && !Verified("PC-B", sneakyB) && asked == 1 && !Verified("192.168.1.50", leafA) && asked == 1,
+        "imported CA of PC-A: for PC-B, or a bare address, the user is asked first");
+}
+
+// Picture data that is not the announced JPEG never reaches the Windows decoder.
+{
+    byte[] Encode(System.Drawing.Imaging.ImageFormat format)
+    {
+        using var picture = new System.Drawing.Bitmap(40, 30);
+        using var stream = new MemoryStream();
+        picture.Save(stream, format);
+        return stream.ToArray();
+    }
+    var jpeg = Encode(System.Drawing.Imaging.ImageFormat.Jpeg);
+    Check(JpegCheck.IsJpegOfSize(jpeg, 40, 30) && !JpegCheck.IsJpegOfSize(jpeg, 41, 30) && !JpegCheck.IsJpegOfSize(jpeg.AsSpan(0, 20), 40, 30)
+          && new[] { System.Drawing.Imaging.ImageFormat.Png, System.Drawing.Imaging.ImageFormat.Gif, System.Drawing.Imaging.ImageFormat.Tiff, System.Drawing.Imaging.ImageFormat.Bmp }
+              .All(f => !JpegCheck.IsJpegOfSize(Encode(f), 40, 30)),
+        "picture data: only a JPEG of the announced size is decoded (PNG, GIF, TIFF, BMP, wrong size refused)");
+}
 
 // ----- Second audit -----
 // A: only Administrators / SYSTEM (or a member of Administrators) may own SecureVNC data.
@@ -451,7 +727,7 @@ using (var mine = CertificateManager.LoadProtected(ServerPaths.ServerCertFile))
 using (var impostorCa = CertificateManager.CreateCa("Impostor CA"))
 using (var impostorLeaf = CertificateManager.IssueServerCertificate(impostorCa, [Environment.MachineName], [System.Net.IPAddress.Loopback]))
 {
-    var trusted = new System.Security.Cryptography.X509Certificates.X509Certificate2Collection(orgCa);
+    var trusted = new List<SecureVNC.Shared.Help.TrustedCa> { new(orgCa, []) };
     var loopback = System.Net.IPAddress.Loopback;
     var packet = SecureVNC.Shared.Help.HelpRequests.Create(mine, "ivan", "printer does not print\r\nFAKE LINE");
     SecureVNC.Shared.Help.VerifiedHelpRequest? help = null;
@@ -471,6 +747,24 @@ using (var impostorLeaf = CertificateManager.IssueServerCertificate(impostorCa, 
     Check(Try(() => SecureVNC.Shared.Help.HelpRequests.Verify(SecureVNC.Shared.Help.HelpRequests.Create(mine, "ivan", "x", computer: "OTHER-PC"), loopback, trusted)) is not null,
         "help request: request naming another computer refused");
 
+    // Third audit: the CA of one computer cannot speak for another; other file types are refused before they cost time.
+    using (var caOfA = CertificateManager.CreateCa("SecureVNC CA PC-A"))
+    using (var boss = CertificateManager.IssueServerCertificate(caOfA, ["PC-ACCOUNTING"], [loopback]))   // certificate name: this machine, not PC-A
+    using (var caOfMe = CertificateManager.CreateCa($"SecureVNC CA {Environment.MachineName}"))
+    using (var me = CertificateManager.IssueServerCertificate(caOfMe, [Environment.MachineName], [loopback]))
+    {
+        SecureVNC.Shared.Help.VerifiedHelpRequest? local = null;
+        Check(Try(() => SecureVNC.Shared.Help.HelpRequests.Verify(SecureVNC.Shared.Help.HelpRequests.Create(boss, "boss", "urgent"), loopback, [new(caOfA, ["PC-A"])])) is not null
+              && Try(() => local = SecureVNC.Shared.Help.HelpRequests.Verify(SecureVNC.Shared.Help.HelpRequests.Create(me, "ivan", "x"), loopback, [new(caOfMe, [])])) is null
+              && local!.ConnectTo == Environment.MachineName,
+            "help request: a computer's own CA counts only for that computer, and Connect uses its name");
+        var pfx = me.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pkcs12);
+        byte[] pfxPacket = [.. "SVNCHELP1"u8, 0, 1, 1, (byte)(pfx.Length >> 8), (byte)pfx.Length, .. pfx, 0, 1, 1];
+        var pfxWatch = System.Diagnostics.Stopwatch.StartNew();
+        err = Try(() => SecureVNC.Shared.Help.HelpRequests.Verify(pfxPacket, loopback, trusted));
+        Check(err?.Message == "Not a certificate.", $"help request: a PKCS#12 file instead of a certificate is refused unopened ({pfxWatch.ElapsedMilliseconds} ms)");
+    }
+
     // Over the network: sent 3 times, shown once.
     int shown = 0;
     using var gotOne = new ManualResetEventSlim();
@@ -483,6 +777,12 @@ using (var impostorLeaf = CertificateManager.IssueServerCertificate(impostorCa, 
     }
     Check(shown == 1, $"help request over UDP: received and shown once (shown {shown}x)");
 }
+
+slowComputer.Worker.Join();
+slowAuth.Worker.Join();
+Check(int.Parse(slowComputer.Result()!) <= 12 && int.Parse(slowAuth.Result()!) <= 22,
+    $"one byte now and then does not keep a place: closed after {slowComputer.Result()} s (computer, limit 10) and {slowAuth.Result()} s (auth server, limit 20)");
+fuzzServer.Stop();
 
 server.Stop();
 auth.Stop();

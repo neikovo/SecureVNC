@@ -25,14 +25,17 @@ public sealed class HelpRequest
     public long IssuedUnix { get; set; }
 }
 
+/// <summary>A CA the viewer trusts, and the names / addresses it was accepted for (empty for an imported file).</summary>
+public sealed record TrustedCa(X509Certificate2 Ca, IReadOnlyCollection<string> Hosts);
+
 /// <summary>A request that passed every check, plus where it came from.</summary>
 public sealed record VerifiedHelpRequest(HelpRequest Request, IPAddress Source, string ConnectTo, DateTime ReceivedLocal);
 
 /// <summary>
 /// "Request help" (phase A): a signed UDP broadcast on the local network. The request is only a notice and never
 /// grants access - logging in stays password + code (+ ticket). It is signed with the computer's certificate key,
-/// so a viewer shows it only when the certificate chains to a CA it already trusts, the name matches and it is fresh;
-/// "Connect" goes to the computer named in that certificate, never to an address someone merely claims.
+/// so a viewer shows it only when the certificate chains to a CA it already trusts for that computer, the name matches and
+/// it is fresh. One computer's own CA counts only for that computer; an organization CA for all of them. "Connect" goes to the computer named in that certificate, never to an address someone merely claims.
 ///
 /// Packet: "SVNCHELP1" | u16 payload length | payload (JSON) | u16 certificate length | certificate (DER) | u16 signature length | signature
 /// </summary>
@@ -72,7 +75,7 @@ public static class HelpRequests
     }
 
     /// <summary>All checks; throws with the reason when the packet must not be shown.</summary>
-    public static VerifiedHelpRequest Verify(byte[] packet, IPAddress source, X509Certificate2Collection trustedCas)
+    public static VerifiedHelpRequest Verify(byte[] packet, IPAddress source, IReadOnlyList<TrustedCa> trustedCas)
     {
         if (packet.Length > 4000 || !packet.AsSpan().StartsWith(Magic)) throw new InvalidDataException("Not a SecureVNC help request.");
         int at = Magic.Length;
@@ -87,19 +90,20 @@ public static class HelpRequests
             return part;
         }
         var payload = Take();
-        using var cert = new X509Certificate2(Take());
+        using var cert = CertificateManager.FromUntrusted(Take());
         var signature = Take();
 
-        if (trustedCas.Count == 0 || !Chains(cert, trustedCas))
-            throw new CryptographicException("The computer's certificate is not from a CA this viewer trusts.");
         using (var key = cert.GetECDsaPublicKey() ?? throw new CryptographicException("No ECDSA key."))
         {
             if (!key.VerifyData((byte[])[.. SigningContext, .. payload], signature, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
                 throw new CryptographicException("Bad signature.");
         }
+        // After the cheap signature check: building a chain takes longer.
+        var certName = Tickets.MyRegisteredName(cert);
+        var trusted = trustedCas.FirstOrDefault(t => CertificateManager.MayVouchFor(t.Ca, certName) && Chains(cert, new X509Certificate2Collection(t.Ca)))
+                      ?? throw new CryptographicException("The computer's certificate is not from a CA this viewer trusts for that computer.");
         var request = JsonSerializer.Deserialize<HelpRequest>(payload, ServerConfig.Json) ?? throw new InvalidDataException("Empty request.");
         if (request.V != 1) throw new InvalidDataException("Unknown version.");
-        var certName = Tickets.MyRegisteredName(cert);
         if (!string.Equals(request.Computer, certName, StringComparison.OrdinalIgnoreCase))
             throw new CryptographicException($"The request says {request.Computer}, the certificate is for {certName}.");
         var age = DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(request.IssuedUnix);
@@ -109,7 +113,10 @@ public static class HelpRequests
 
         // Connect to the address the request came from only if the certificate itself names it; otherwise to the name.
         var src = source.IsIPv4MappedToIPv6 ? source.MapToIPv4() : source;
-        string connectTo = CertificateManager.SanAddresses(cert).Contains(src) ? src.ToString() : certName;
+        // (and, for a single computer's own CA, only if this viewer has already connected to that address).
+        bool useAddress = CertificateManager.SanAddresses(cert).Contains(src)
+                          && (CertificateManager.IsOrganizationCa(trusted.Ca) || trusted.Hosts.Contains(src.ToString()));
+        string connectTo = useAddress ? src.ToString() : certName;
         return new VerifiedHelpRequest(request, src, connectTo, DateTime.Now);
     }
 
@@ -173,7 +180,11 @@ public static class HelpRequests
 public sealed class HelpListener : IDisposable
 {
     private readonly UdpClient _udp;
-    private readonly Func<X509Certificate2Collection> _trustedCas;
+    private readonly Func<IReadOnlyList<TrustedCa>> _trustedCas;
+    private IReadOnlyList<TrustedCa> _cas = [];
+    private DateTime _casReadUtc, _secondUtc;
+    private int _thisSecond;
+    private readonly Dictionary<IPAddress, int> _perSource = [];
     private readonly ConcurrentDictionary<string, DateTime> _seenIds = new();
     private readonly ConcurrentDictionary<string, DateTime> _lastPerComputer = new();
     private readonly CancellationTokenSource _cts = new();
@@ -181,7 +192,7 @@ public sealed class HelpListener : IDisposable
     public event Action<VerifiedHelpRequest>? Received;
     public event Action<string>? Rejected;
 
-    public HelpListener(Func<X509Certificate2Collection> trustedCas, int port = HelpRequests.Port, IPAddress? bind = null)
+    public HelpListener(Func<IReadOnlyList<TrustedCa>> trustedCas, int port = HelpRequests.Port, IPAddress? bind = null)
     {
         _trustedCas = trustedCas;
         _udp = new UdpClient(AddressFamily.InterNetwork);
@@ -203,10 +214,12 @@ public sealed class HelpListener : IDisposable
             catch (ObjectDisposedException) { break; }
             catch (SocketException) { continue; }
 
+            if (!WithinLimits(packet.RemoteEndPoint.Address)) continue;
             try
             {
-                var verified = HelpRequests.Verify(packet.Buffer, packet.RemoteEndPoint.Address, _trustedCas());
                 var now = DateTime.UtcNow;
+                if (now - _casReadUtc > TimeSpan.FromSeconds(5)) (_cas, _casReadUtc) = (_trustedCas(), now);
+                var verified = HelpRequests.Verify(packet.Buffer, packet.RemoteEndPoint.Address, _cas);
                 foreach (var (id, t) in _seenIds) if (now - t > TimeSpan.FromMinutes(10)) _seenIds.TryRemove(id, out _);
                 if (!_seenIds.TryAdd(verified.Request.Id, now)) continue;   // repeat of a request already shown
                 var computer = verified.Request.Computer.ToUpperInvariant();
@@ -219,6 +232,23 @@ public sealed class HelpListener : IDisposable
                 Rejected?.Invoke($"{packet.RemoteEndPoint.Address}: {ex.Message}");
             }
         }
+    }
+
+    /// <summary>Checking a signature costs time, so a flood is dropped unread: 6 packets a second per sender, 50 in all.</summary>
+    private bool WithinLimits(IPAddress source)
+    {
+        var now = DateTime.UtcNow;
+        if (now - _secondUtc >= TimeSpan.FromSeconds(1))
+        {
+            _secondUtc = now;
+            _thisSecond = 0;
+            _perSource.Clear();
+        }
+        int fromSource = _perSource.GetValueOrDefault(source);
+        if (_thisSecond >= 50 || fromSource >= 6) return false;
+        _thisSecond++;
+        _perSource[source] = fromSource + 1;
+        return true;
     }
 
     public void Dispose()

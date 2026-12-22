@@ -18,8 +18,6 @@ public sealed class UserRecord
 
 public sealed partial class UserStore
 {
-    private static readonly object FileLock = new();
-
     private string _file = ServerPaths.UsersFile;
 
     public List<UserRecord> Users { get; set; } = [];
@@ -43,7 +41,7 @@ public sealed partial class UserStore
 
     public static UserStore Load(string file)
     {
-        lock (FileLock)
+        using (FileGate.Enter(file))
         {
             var store = File.Exists(file)
                 ? JsonSerializer.Deserialize<UserStore>(File.ReadAllText(file), ServerConfig.Json) ?? new()
@@ -55,7 +53,7 @@ public sealed partial class UserStore
 
     public void Save()
     {
-        lock (FileLock)
+        using (FileGate.Enter(_file))
         {
             var tmp = _file + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(this, ServerConfig.Json));
@@ -67,19 +65,25 @@ public sealed partial class UserStore
         Users.FirstOrDefault(u => string.Equals(u.Name, name, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// How new authenticator secrets are protected. Default: Windows DPAPI (computers). The Auth Console switches it to
-    /// the auth server's vault (master password); secrets are then stored as "sealed:...".
+    /// Loads the current file, changes it and saves it, while no other process (agent, Manager, Admin) can write it.
+    /// Always change users this way: a Load ... Save far apart would undo what someone else saved in between.
     /// </summary>
-    public static Func<byte[], string> SealSecret { get; set; } = secret => Convert.ToBase64String(Dpapi.Protect(secret));
-
-    private static byte[] OpenSecret(string stored) =>
-        Central.Vault.IsSealedText(stored) ? Central.Vault.UnsealText(stored) : Dpapi.Unprotect(Convert.FromBase64String(stored));
+    public static void Update(Action<UserStore> change)
+    {
+        var file = ServerPaths.UsersFile;
+        using (FileGate.Enter(file))
+        {
+            var store = Load(file);
+            change(store);
+            store.Save();
+        }
+    }
 
     public static UserRecord CreateRecord(string name, string password, byte[] totpSecret, long acceptedStep) => new()
     {
         Name = name,
         PasswordHash = PasswordHasher.Hash(password),
-        TotpSecret = SealSecret(totpSecret),
+        TotpSecret = Convert.ToBase64String(Dpapi.Protect(totpSecret)),
         LastTotpStep = acceptedStep,
         CreatedUtc = DateTime.UtcNow,
     };
@@ -88,31 +92,41 @@ public sealed partial class UserStore
     /// Verifies password + TOTP. Re-reads the file each time so changes made by
     /// SecureVNC.Admin apply without restarting the server.
     /// </summary>
-    public static bool Authenticate(string name, string password, string code) =>
-        Authenticate(ServerPaths.UsersFile, name, password, code);
-
-    public static bool Authenticate(string file, string name, string password, string code)
+    public static bool Authenticate(string name, string password, string code)
     {
-        lock (FileLock)
+        if (CheckLogin(Load().Find(name), password, code, s => Dpapi.Unprotect(Convert.FromBase64String(s))) is not { } login) return false;
+        bool accepted = false;
+        Update(store => accepted = UseCode(store.Find(name), login));
+        return accepted;
+    }
+
+    /// <summary>A login that passed password and code; the code still has to be used up with <see cref="UseCode"/>.</summary>
+    public sealed record PassedLogin(string PasswordHash, string TotpSecret, long Step);
+
+    /// <summary>The slow part, without any lock. Null when password or code is wrong; unknown users take as long as known ones.</summary>
+    public static PassedLogin? CheckLogin(UserRecord? user, string password, string code, Func<string, byte[]> openSecret)
+    {
+        if (user is null)
         {
-            var store = Load(file);
-            var user = store.Find(name);
-            if (user is null)
-            {
-                PasswordHasher.BurnTime(password);
-                return false;
-            }
-            if (!PasswordHasher.Verify(password, user.PasswordHash)) return false;
-
-            var secret = OpenSecret(user.TotpSecret);
-            long step;
-            try { step = Totp.Verify(secret, code, DateTimeOffset.UtcNow); }
-            finally { CryptographicOperations.ZeroMemory(secret); }
-
-            if (step < 0 || step <= user.LastTotpStep) return false;
-            user.LastTotpStep = step;
-            store.Save();
-            return true;
+            PasswordHasher.BurnTime(password);
+            return null;
         }
+        if (!PasswordHasher.Verify(password, user.PasswordHash)) return null;
+        var secret = openSecret(user.TotpSecret);
+        long step;
+        try { step = Totp.Verify(secret, code, DateTimeOffset.UtcNow); }
+        finally { CryptographicOperations.ZeroMemory(secret); }
+        return step < 0 || step <= user.LastTotpStep ? null : new PassedLogin(user.PasswordHash, user.TotpSecret, step);
+    }
+
+    /// <summary>
+    /// Under the caller's lock, on the freshly loaded record: the user must still exist with the same password and
+    /// authenticator, and the code must not have been used meanwhile.
+    /// </summary>
+    public static bool UseCode(UserRecord? user, PassedLogin login)
+    {
+        if (user is null || user.PasswordHash != login.PasswordHash || user.TotpSecret != login.TotpSecret || login.Step <= user.LastTotpStep) return false;
+        user.LastTotpStep = login.Step;
+        return true;
     }
 }

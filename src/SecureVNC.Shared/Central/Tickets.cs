@@ -86,15 +86,16 @@ public static class Tickets
         string code, string computer, byte[] nonce)
     {
         var (host, port) = CentralProtocol.ParseAddress(authServer);
-        using var tcp = new TcpClient();
+        TcpClient connected;
         try
         {
-            if (!tcp.ConnectAsync(host, port).Wait(TimeSpan.FromSeconds(5))) throw new IOException("no answer");
+            connected = NetworkInfo.Connect(host, port, TimeSpan.FromSeconds(5));
         }
         catch (Exception ex)
         {
             throw new IOException($"The SecureVNC authentication server ({host}:{port}) is not reachable. Try again later.", ex);
         }
+        using var tcp = connected;
         var ns = tcp.GetStream();
         ns.ReadTimeout = ns.WriteTimeout = 15_000;
         using var ssl = new SslStream(ns, false, (_, cert, _, _) => cert is not null && IsAuthServer(new X509Certificate2(cert), host, organizationCa));

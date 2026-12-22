@@ -23,7 +23,13 @@ public static class CentralClient
     public static void Join(string server, string caFingerprint, string joinKey, Action<string> log)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var response = Call(server, caFingerprint, clientCert: null, new CentralRequest
+        // Already joined to this auth server (even with an expired certificate): prove to be the same computer. Without
+        // that proof the auth server gives an existing name away only after an administrator allows it.
+        var before = ServerConfig.Load();
+        using var current = before.IsCentral && File.Exists(ServerPaths.ServerCertFile)
+                            && CentralProtocol.SameFingerprint(before.AuthServerFingerprint, caFingerprint)
+            ? CertificateManager.LoadProtected(ServerPaths.ServerCertFile) : null;
+        var response = Call(server, caFingerprint, current, new CentralRequest
         {
             Op = "enroll",
             JoinKey = joinKey,
@@ -33,7 +39,7 @@ public static class CentralClient
         });
         if (!response.Ok) throw new InvalidOperationException(response.Error ?? "The auth server refused to join.");
 
-        using var ca = new X509Certificate2(Convert.FromBase64String(response.CaCertificate!));
+        using var ca = CertificateManager.FromUntrusted(Convert.FromBase64String(response.CaCertificate!));
         if (!CentralProtocol.SameFingerprint(CertificateManager.Fingerprint(ca), caFingerprint))
             throw new AuthenticationException("The auth server sent a different CA than the fingerprint you entered.");
 
@@ -150,7 +156,7 @@ public static class CentralClient
 
     private static void SaveIssued(string certificateBase64, ECDsa key)
     {
-        using var issued = new X509Certificate2(Convert.FromBase64String(certificateBase64));
+        using var issued = CertificateManager.FromUntrusted(Convert.FromBase64String(certificateBase64));
         using var withKey = issued.CopyWithPrivateKey(key);
         CertificateManager.SaveProtected(withKey, ServerPaths.ServerCertFile);
     }
@@ -162,9 +168,7 @@ public static class CentralClient
     private static CentralResponse Call(string server, string caFingerprint, X509Certificate2? clientCert, CentralRequest request)
     {
         var (host, port) = CentralProtocol.ParseAddress(server);
-        using var tcp = new TcpClient();
-        if (!tcp.ConnectAsync(host, port).Wait(ConnectTimeout))
-            throw new IOException($"Auth server {host}:{port} did not answer.");
+        using var tcp = NetworkInfo.Connect(host, port, ConnectTimeout);
         var ns = tcp.GetStream();
         ns.ReadTimeout = ns.WriteTimeout = 15_000;
         using var ssl = new SslStream(ns, leaveInnerStreamOpen: false,

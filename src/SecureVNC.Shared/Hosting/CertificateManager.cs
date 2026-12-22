@@ -68,11 +68,11 @@ public static class CertificateManager
     }
 
     public static X509Certificate2 IssueServerCertificate(
-        X509Certificate2 ca, IReadOnlyCollection<string> dnsNames, IReadOnlyCollection<IPAddress> ips, string? extraEku = null)
+        X509Certificate2 ca, IReadOnlyCollection<string> dnsNames, IReadOnlyCollection<IPAddress> ips, string? extraEku = null, TimeSpan? lifetime = null)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var publicKey = PublicKey.CreateFromSubjectPublicKeyInfo(key.ExportSubjectPublicKeyInfo(), out _);
-        using var cert = IssueCertificate(ca, publicKey, Environment.MachineName, dnsNames, ips, clientAuth: false, extraEku: extraEku);
+        using var cert = IssueCertificate(ca, publicKey, Environment.MachineName, dnsNames, ips, clientAuth: false, lifetime, extraEku);
         return cert.CopyWithPrivateKey(key);
     }
 
@@ -122,8 +122,43 @@ public static class CertificateManager
     public static void SaveProtected(X509Certificate2 certWithKey, string path) =>
         File.WriteAllBytes(path, Dpapi.Protect(certWithKey.Export(X509ContentType.Pkcs12)));
 
-    public static X509Certificate2 LoadProtected(string path) =>
-        new(Dpapi.Unprotect(File.ReadAllBytes(path)), (string?)null, X509KeyStorageFlags.Exportable);
+    /// <param name="signingOnly">
+    /// Keeps the key in memory. Windows TLS cannot use such a key, so certificates for TLS are loaded without it and
+    /// Windows holds their key in a temporary key file.
+    /// </param>
+    public static X509Certificate2 LoadProtected(string path, bool signingOnly = false) =>
+        new(Dpapi.Unprotect(File.ReadAllBytes(path)), (string?)null,
+            X509KeyStorageFlags.Exportable | (signingOnly ? X509KeyStorageFlags.EphemeralKeySet : 0));
+
+    /// <summary>
+    /// A certificate received from someone else. Only a plain certificate is accepted: the X509Certificate2 constructor
+    /// also opens PKCS#12 files, and one of those can keep the processor busy for a long time.
+    /// </summary>
+    public static X509Certificate2 FromUntrusted(byte[] data)
+    {
+        if (data.Length is 0 or > 16 * 1024 || X509Certificate2.GetCertContentType(data) != X509ContentType.Cert)
+            throw new CryptographicException("Not a certificate.");
+        return new X509Certificate2(data);
+    }
+
+    private const string OrganizationCaPrefix = "SecureVNC Organization CA";
+    private const string ComputerCaPrefix = "SecureVNC CA ";
+
+    /// <summary>The CA of an auth server, as opposed to one computer's own CA.</summary>
+    public static bool IsOrganizationCa(X509Certificate2 ca) =>
+        ca.GetNameInfo(X509NameType.SimpleName, forIssuer: false).StartsWith(OrganizationCaPrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    /// A computer's own CA speaks only for that computer: whoever controls PC-A holds its CA key and could issue a
+    /// certificate for any other name. An organization CA speaks for every computer.
+    /// </summary>
+    public static bool MayVouchFor(X509Certificate2 ca, string computerName)
+    {
+        if (IsOrganizationCa(ca)) return true;
+        var name = ca.GetNameInfo(X509NameType.SimpleName, forIssuer: false);
+        return name.StartsWith(ComputerCaPrefix, StringComparison.Ordinal)
+               && string.Equals(name[ComputerCaPrefix.Length..], computerName, StringComparison.OrdinalIgnoreCase);
+    }
 
     public static string Fingerprint(X509Certificate2 cert) =>
         string.Join(":", cert.GetCertHash(HashAlgorithmName.SHA256).Select(b => b.ToString("X2")));
@@ -157,7 +192,7 @@ public static class CertificateManager
     /// <summary>Keeps a TLS certificate, signed by the CA in <paramref name="caKeyFile"/>, valid for this machine.</summary>
     public static ServerCredentials EnsureLeaf(string caKeyFile, string leafFile, Action<string> log, bool forceReissue = false, string? extraEku = null)
     {
-        using var ca = LoadProtected(caKeyFile);
+        using var ca = LoadProtected(caKeyFile, signingOnly: true);
         var (dns, ips) = CurrentIdentity();
         X509Certificate2? server = !forceReissue && File.Exists(leafFile) ? LoadProtected(leafFile) : null;
 

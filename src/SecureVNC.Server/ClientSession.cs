@@ -36,12 +36,15 @@ internal sealed class ClientSession(
 
     public void Run()
     {
+        // Overall limits, however slowly the other side sends: TLS in 10 s, the login (with a certificate question and the
+        // way to the auth server) in 60 s.
+        using var deadline = new LoginDeadline(tcp, TimeSpan.FromSeconds(10));
         try
         {
             DesktopSwitcher.SyncThreadToInputDesktop();
             tcp.NoDelay = true;
             var ns = tcp.GetStream();
-            ns.ReadTimeout = 30_000;    // the whole login must finish in time
+            ns.ReadTimeout = 30_000;
             ns.WriteTimeout = 30_000;
             _ssl = new SslStream(ns, leaveInnerStreamOpen: false);
             _ssl.AuthenticateAsServer(new SslServerAuthenticationOptions
@@ -51,8 +54,9 @@ internal sealed class ClientSession(
                 ClientCertificateRequired = false,
                 CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
             });
+            deadline.Extend(TimeSpan.FromSeconds(60));
             var r = new RfbReader(_ssl);
-            if (!Handshake(r)) return;
+            if (!Handshake(r) || !deadline.Finish()) return;
 
             ns.ReadTimeout = Timeout.Infinite;
             Authenticated?.Invoke(this);
