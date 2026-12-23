@@ -15,6 +15,7 @@ namespace SecureVNC.Shared.Central;
 ///   verify  (client certificate)     user + password + code + client  -> ok / failed
 ///   ping    (client certificate)                                      -> ok + computer name (status check)
 ///   ticket  (viewer, no certificate) user + password + code + computer + nonce -> signed ticket (see Tickets)
+///   computers (viewer, no certificate) user + password + code         -> names of the computers it may connect to
 ///   confirm (client certificate)     ticket number + nonce            -> ok + user, once per ticket
 /// </summary>
 public static class CentralProtocol
@@ -96,7 +97,12 @@ public sealed class CentralRequest
     public string? Nonce { get; set; }
     /// <summary>confirm: the ticket number.</summary>
     public string? TicketId { get; set; }
+    /// <summary>ticket: send the list of computers along (viewers before 1.8 do not expect one).</summary>
+    public bool WantComputers { get; set; }
 }
+
+/// <summary>A computer in the viewer's list. The address only helps when the name is not found; the certificate must match the name.</summary>
+public sealed record ComputerEntry(string Name, string Address);
 
 public sealed class CentralResponse
 {
@@ -110,6 +116,8 @@ public sealed class CentralResponse
     /// <summary>ticket: the signed ticket (JSON, base64) and its signature (base64).</summary>
     public string? Ticket { get; set; }
     public string? Signature { get; set; }
+    /// <summary>ticket / computers: allowed computers, for the viewer's list.</summary>
+    public List<ComputerEntry>? Computers { get; set; }
     /// <summary>confirm: the user the ticket was issued to.</summary>
     public string? User { get; set; }
 }

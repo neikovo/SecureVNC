@@ -32,9 +32,11 @@ internal sealed class AuthMainForm : ManagerForm
         server.Controls.Add(_connect);
         server.Controls.Add(new Label
         {
-            Text = "To join a computer: SecureVNC Manager on it > Join auth server... and enter this server's address, the CA fingerprint and the join key.",
+            Text = "To add computers: Create installation package... and run it on them - nothing to type. (By hand: SecureVNC Manager on the computer > " +
+                   "Join auth server... with this server's address, the CA fingerprint and the join key.)",
             AutoSize = true, MaximumSize = new Size(ContentWidth, 0), Margin = new Padding(3, 8, 3, 2),
         });
+        server.Controls.Add(Buttons(("Create installation package...", CreatePackage)));
         server.Controls.Add(new Label { Text = "CA fingerprint:", AutoSize = true, Margin = new Padding(3, 6, 3, 2) });
         server.Controls.Add(_fingerprint);
         server.Controls.Add(new Label { Text = "Join key (secret - anyone with it can join a computer):", AutoSize = true, Margin = new Padding(3, 6, 3, 2) });
@@ -46,7 +48,7 @@ internal sealed class AuthMainForm : ManagerForm
             ("New join key...", NewJoinKey)));
         server.Controls.Add(Buttons(
             ("Export CA for clients...", () => ExportCa(_paths.CaCertFile, "SecureVNC-Organization-CA.cer",
-                "Import this file once in SecureVNC Client (\"Import CA...\"): it then trusts every computer joined to this auth server.")),
+                "Import this file once in SecureVNC Client (\"Import...\"): it then trusts every computer joined to this auth server.")),
             ("Lock now", LockNow),
             ("Change master password...", ChangeMasterPassword)));
         server.Controls.Add(Buttons(
@@ -77,6 +79,7 @@ internal sealed class AuthMainForm : ManagerForm
         Page("Computers", _approval, _computers, Buttons(
             ("Block", () => SetBlocked(true)),
             ("Approve / allow", () => SetBlocked(false)),
+            ("Approve all waiting", ApproveAll),
             ("Allow re-join", AllowRejoin),
             ("Delete", DeleteComputer),
             ("Refresh", RefreshAll)));
@@ -173,7 +176,8 @@ internal sealed class AuthMainForm : ManagerForm
     {
         if (MessageBox.Show(this,
                 "Create a new join key? The old one stops working at once: computers already joined keep working, but new " +
-                "computers and clones made from an image with the old key cannot join until they get the new one.",
+                "computers and clones made from an image with the old key cannot join until they get the new one. " +
+                "All installation packages stop working too.",
                 "SecureVNC", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
         _server.Send("newjoinkey");
         _keyShown = true;
@@ -194,6 +198,30 @@ internal sealed class AuthMainForm : ManagerForm
     {
         if (SelectedComputer() is not { } c) return;
         _server.Send(blocked ? "block" : "allow", r => r.Computer = c.Name);
+        RefreshAll();
+    }
+
+    private void CreatePackage()
+    {
+        using var dlg = new DeployDialog(_paths, _server);
+        dlg.ShowDialog(this);
+        RefreshAll();
+    }
+
+    /// <summary>Approves exactly the computers named in the question, not ones that arrive meanwhile.</summary>
+    private void ApproveAll()
+    {
+        RefreshAll();
+        var waiting = _computers.Items.Cast<ListViewItem>().Select(i => (ComputerRecord)i.Tag!).Where(c => c.Pending && !c.Revoked).ToList();
+        if (waiting.Count == 0)
+        {
+            MessageBox.Show(this, "No computer waits for approval.", "SecureVNC", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        var names = string.Join("\n", waiting.Take(40).Select(c => $"{c.Name}  ({c.LastAddress})")) + (waiting.Count > 40 ? $"\n... and {waiting.Count - 40} more" : "");
+        if (MessageBox.Show(this, $"Approve these {waiting.Count} computers? Do you know all of them?\n\n{names}", "SecureVNC",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        foreach (var c in waiting) _server.Send("allow", r => r.Computer = c.Name);
         RefreshAll();
     }
 

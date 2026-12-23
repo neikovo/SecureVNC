@@ -19,6 +19,16 @@ if (args.Length == 2 && args[0] == "--child-users")   // second process of the "
     return 0;
 }
 
+// .NET leaves every CA a TLS server used in the account's "Intermediate CA" store: take away what this run adds.
+HashSet<string> StoredCas(Action<X509Store>? change = null)
+{
+    using var store = new X509Store(StoreName.CertificateAuthority, StoreLocation.CurrentUser);
+    store.Open(change is null ? OpenFlags.ReadOnly : OpenFlags.ReadWrite);
+    change?.Invoke(store);
+    return store.Certificates.Where(c => c.Subject.StartsWith("CN=SecureVNC ")).Select(c => c.Thumbprint).ToHashSet();
+}
+var casBefore = StoredCas();
+
 Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);   // same as the real server
 int failures = 0;
 void Check(bool ok, string what)
@@ -484,9 +494,22 @@ bool rejoined = false;
 err = Try(() => rejoined = MachineIdentity.Guard(_ => { }));
 Check(err is null && rejoined && MachineIdentity.Saved is { } id && MachineIdentity.Matches(id, MachineIdentity.Current),
     $"cloned computer joins again by itself {err?.Message}");
-err = Try(() => RfbClient.Connect(new ConnectOptions("127.0.0.1", 15901, "central2", password,
-    Totp.Compute(adminSecret2, Totp.CurrentStep(DateTimeOffset.UtcNow) + 1)), TrustStore.Load(), Trust).Dispose());
-Check(err is null, $"central login after re-join {err?.Message}");
+err = Try(() => RfbClient.Connect(new ConnectOptions("OTHER-PC", 15901, "central2", password, "000000", Address: "127.0.0.1"), TrustStore.Load(), Trust).Dispose());
+Check(err is AuthenticationException && err.Message.Contains("OTHER-PC"), $"computer list: another computer at the saved address is refused before any password is sent ({err?.Message})");
+List<ComputerEntry>? listed = null;
+string? listedServer = null;
+err = Try(() =>
+{
+    using var c = RfbClient.Connect(new ConnectOptions(myName + ".local", 15901, "central2", password,
+        Totp.Compute(adminSecret2, Totp.CurrentStep(DateTimeOffset.UtcNow) + 1), Address: "127.0.0.1"), TrustStore.Load(), Trust);
+    (listed, listedServer) = (c.Computers, c.AuthServer);
+    ComputerList.Remember(c.AuthServer!, c.OrganizationCa!);
+    ComputerList.Save(c.Computers!);
+});
+Check(err is null, $"central login after re-join; a name that is not found is reached at the saved address {err?.Message}");
+Check(listed is not null && listed.Any(c => c.Name == myName) && listed.All(c => c.Name != "WAIT-PC") && listedServer == authAddress
+      && ComputerList.Load().AddressOf(myName) == "127.0.0.1" && ComputerList.Organization()?.AuthServer == authAddress,
+    $"a login brings the list of allowed computers ({listed?.Count}), without the ones that wait for approval");
 
 // ----- Master password: lock, change -----
 auth.Lock("test");
@@ -569,6 +592,121 @@ if (!ServerPaths.IsAdministrator())
     Check(first.State == "not-set-up" && setup.State == "unlocked" && served == 30 && !stranger.Ok && afterSilent.Ok && silentWatch.Elapsed.TotalSeconds < 14,
         $"Auth Console pipe: setup, login, 30 requests; no session, no answer; a silent client is dropped after {silentWatch.Elapsed.TotalSeconds:F0} s");
     pipeService.Stop();
+}
+
+// ----- Installation packages: own auth server, nobody types anything -----
+{
+    var depPaths = new AuthPaths(Path.Combine(temp, "auth-deploy"));
+    AuthData.Prepare(depPaths);
+    var depConfig = AuthConfig.Load(depPaths);
+    depConfig.Port = 15906;
+    depConfig.Save(depPaths);
+    var dep = new CentralAuthService(depPaths);
+    dep.Start("127.0.0.1", unlockPipe: false);
+    dep.HandleConsole(new AuthPipeRequest { Op = "setup", Password = master });
+    var depSession = dep.HandleConsole(new AuthPipeRequest { Op = "login" }).Session;
+    AuthPipeResponse Dep(string op, Action<AuthPipeRequest>? fill = null)
+    {
+        var request = new AuthPipeRequest { Op = op, Session = depSession };
+        fill?.Invoke(request);
+        return dep.HandleConsole(request);
+    }
+    const string depAddress = "127.0.0.1:15906";
+    var depPrint = AuthData.CaFingerprint(depPaths);
+    using var depCa = new X509Certificate2(File.ReadAllBytes(depPaths.CaCertFile));
+    (CentralResponse Response, X509Certificate2? Cert) DepEnroll(string name, string key, X509Certificate2? proof = null)
+    {
+        using var k = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        var response = CentralClient.Request(depAddress, depPrint, proof, new CentralRequest
+        {
+            Op = "enroll", JoinKey = key, MachineName = name, MachineGuid = "g-" + name, PublicKey = Convert.ToBase64String(k.ExportSubjectPublicKeyInfo()),
+        });
+        if (!response.Ok) return (response, null);
+        using var plain = CertificateManager.FromUntrusted(Convert.FromBase64String(response.Certificate!));
+        using var full = plain.CopyWithPrivateKey(k);
+        return (response, new X509Certificate2(full.Export(X509ContentType.Pkcs12)));
+    }
+
+    Check(!Dep("deploykey").Ok && !Dep("deploykey", r => r.Days = 9999).Ok && !dep.HandleConsole(new AuthPipeRequest { Op = "deploykey", Days = 7 }).Ok,
+        "package key: only for a logged-in administrator, 1 to 90 days");
+    var packageKey = Dep("deploykey", r => r.Days = 7).JoinKey!;
+    var programs = Path.Combine(temp, "programs");
+    Directory.CreateDirectory(programs);
+    File.WriteAllText(Path.Combine(programs, DeploymentPackage.SetupFile), "setup");
+    File.WriteAllText(Path.Combine(programs, DeploymentPackage.ClientFile), "client");
+    var packageDir = Path.Combine(temp, "package");
+    var deployFile = new DeployFile(depAddress, depPrint, packageKey, "1.8.0");
+    DeploymentPackage.Create(packageDir, programs, deployFile, depCa, "works until tomorrow");
+    var computersDir = Path.Combine(packageDir, DeploymentPackage.ComputersFolder);
+    var read = DeployFile.Read(Path.Combine(computersDir, DeployFile.FileName));
+    var rights = new DirectoryInfo(computersDir).GetAccessControl().GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier))
+        .Cast<System.Security.AccessControl.FileSystemAccessRule>().Select(x => ((System.Security.Principal.SecurityIdentifier)x.IdentityReference)).ToList();
+    var clientFiles = string.Concat(Directory.GetFiles(Path.Combine(packageDir, DeploymentPackage.ClientFolder), "*", SearchOption.AllDirectories).Select(File.ReadAllText));
+    Check(read == deployFile && !clientFiles.Contains(packageKey)
+          && !rights.Any(x => x.IsWellKnown(System.Security.Principal.WellKnownSidType.BuiltinUsersSid) || x.IsWellKnown(System.Security.Principal.WellKnownSidType.AuthenticatedUserSid)),
+        "package: computers get server, fingerprint and key; the client folder has no key; other users cannot open the computers folder");
+    Check(Try(() => DeploymentPackage.Create(packageDir, programs, deployFile, depCa, "")) is IOException, "package: an existing one is not overwritten");
+    Check(deployFile.Covers(new Version(1, 8, 0, 0)) && deployFile.Covers(new Version(1, 10, 0, 0)) && !deployFile.Covers(new Version(1, 7, 0, 0)),
+        "package: a computer with the same or a newer version is skipped, an older one is updated");
+
+    var names = Enumerable.Range(1, 25).Select(i => $"PC-{i:00}").ToList();
+    Dep("approval", r => r.Flag = true);
+    var joined = names.AsParallel().WithDegreeOfParallelism(5).Select(n => (Name: n, Result: DepEnroll(n, read.JoinKey))).ToList();
+    Dep("approval", r => r.Flag = false);
+    var waitingCount = Dep("list").Computers!.Count(c => c.Pending);
+    foreach (var n in names.Take(24)) Dep("allow", r => r.Computer = n);
+    Check(joined.All(j => j.Result.Response.Ok) && waitingCount == 25 && Dep("list").Computers!.Count(c => !c.Pending) == 24,
+        $"25 computers join with one package, wait for approval and are approved ({joined.Count(j => j.Result.Response.Ok)} joined)");
+
+    // The package ends.
+    dep.Lock("test edits the data");
+    using (var v = Vault.Open(depPaths, master))
+        v.Update(s => s.DeployKeys.ForEach(k => k.ExpiresUtc = DateTime.UtcNow.AddMinutes(-1)));
+    dep.Unlock(master);
+    depSession = dep.HandleConsole(new AuthPipeRequest { Op = "login" }).Session;
+    var late = DepEnroll("PC-LATE", packageKey).Response;
+    Check(!late.Ok && late.Error!.Contains("expired"), $"after its end the package joins nobody ({late.Error})");
+    var pc1 = joined.Single(j => j.Name == "PC-01").Result.Cert!;
+    var pc2 = joined.Single(j => j.Name == "PC-02").Result.Cert!;
+    Check(!DepEnroll("PC-01", packageKey).Response.Ok && !DepEnroll("PC-01", packageKey, pc2).Response.Ok && !DepEnroll("PC-NEW", packageKey, pc1).Response.Ok
+          && DepEnroll("PC-01", packageKey, pc1).Response.Ok,
+        "after the package ended a joined computer still renews itself with its own certificate, and only itself");
+    Dep("block", r => r.Computer = "PC-02");
+    Dep("delete", r => r.Computer = "PC-03");
+    Check(!DepEnroll("PC-02", packageKey, pc2).Response.Ok && !DepEnroll("PC-03", packageKey, joined.Single(j => j.Name == "PC-03").Result.Cert).Response.Ok,
+        "a blocked or deleted computer does not come back with its certificate alone");
+    dep.Stop();   // forgets the refused attempts of 127.0.0.1
+    dep = new CentralAuthService(depPaths);
+    dep.Start("127.0.0.1", unlockPipe: false);
+    dep.Unlock(master);
+    depSession = dep.HandleConsole(new AuthPipeRequest { Op = "login" }).Session;
+    var leaked = Dep("deploykey", r => r.Days = 7).JoinKey!;
+    var before = DepEnroll("PC-A", leaked).Response.Ok;
+    Dep("newjoinkey");
+    Check(before && !DepEnroll("PC-B", leaked).Response.Ok, "'New join key' cancels the packages that are out there");
+
+    // The viewer: its list of computers, and the ready client folder.
+    var listSecret = Totp.NewSecret();
+    Dep("adduser", r => (r.User, r.Password, r.Secret, r.Step) = ("lister", password, Convert.ToBase64String(listSecret), 0));
+    var listCode = Totp.Compute(listSecret, Totp.CurrentStep(DateTimeOffset.UtcNow));
+    var refused = Tickets.RequestComputers(depAddress, depCa, "lister", "wrong password", listCode);
+    var allowed = Tickets.RequestComputers(depAddress, depCa, "lister", password, listCode);
+    var again = Tickets.RequestComputers(depAddress, depCa, "lister", password, listCode);
+    Check(!refused.Ok && refused.Computers is null && allowed.Ok && allowed.Computers!.Count == 23 && allowed.Computers.All(c => c.Name is not ("PC-02" or "PC-25"))
+          && !again.Ok, $"list of computers: password and a fresh code needed; no blocked or waiting ones ({allowed.Computers?.Count})");
+    var clientDir = Path.Combine(packageDir, DeploymentPackage.ClientFolder, "SecureVNC-data");
+    TrustStore.UseDirForTesting(clientDir);
+    var profile = ComputerList.UseOrganization();
+    using (var single = CertificateManager.CreateCa("SecureVNC CA PC-A"))
+    {
+        var odd = Path.Combine(temp, "odd.json");
+        new OrganizationProfile("evil", Convert.ToBase64String(single.RawData)).Save(odd);
+        Check(profile?.AuthServer == depAddress && TrustStore.Load().Imported().Any(c => c.Thumbprint == depCa.Thumbprint)
+              && Try(() => ComputerList.Import(odd)) is InvalidDataException,
+            "ready client: trusts the organization at first start; a file with another kind of CA is refused");
+    }
+    TrustStore.UseDirForTesting(Path.Combine(temp, "client"));
+    dep.Stop();
 }
 
 // Upgrade of 1.4 - 1.6 data (key pair vault, separate sealed files).
@@ -787,6 +925,11 @@ fuzzServer.Stop();
 server.Stop();
 auth.Stop();
 Thread.Sleep(300);
+var casAfter = StoredCas(store =>
+{
+    foreach (var c in store.Certificates.Where(c => c.Subject.StartsWith("CN=SecureVNC ") && !casBefore.Contains(c.Thumbprint))) store.Remove(c);
+});
+Check(casAfter.SetEquals(casBefore), "the self-test leaves no certificates behind in Windows");
 if (failures == 0)
 {
     try { Directory.Delete(temp, recursive: true); } catch { /* key files may still be open */ }

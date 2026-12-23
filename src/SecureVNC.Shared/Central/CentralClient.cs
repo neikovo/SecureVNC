@@ -150,8 +150,7 @@ public static class CentralClient
         }
 
         var ca = new X509Certificate2(File.ReadAllBytes(ServerPaths.CaCertFile));
-        var context = SslStreamCertificateContext.Create(server, [ca], offline: true);
-        return new ServerCredentials(server, ca, context);
+        return new ServerCredentials(server, ca, CertificateManager.TlsContext(server, ca));
     }
 
     private static void SaveIssued(string certificateBase64, ECDsa key)

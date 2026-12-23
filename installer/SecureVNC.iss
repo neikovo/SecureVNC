@@ -5,6 +5,9 @@
 ;  - Auth Server: central administrators (configure-auth.ps1); then the Auth Console opens.
 ; Silent install of a computer that uses an auth server:
 ;   SecureVNC-Setup.exe /VERYSILENT /COMPONENTS=server /AUTHSERVER=srv01 /AUTHFP=AB:CD:... /JOINKEY=XXXX-XXXX-...
+; or, as the installation package of the Auth Console does (nothing secret on the command line):
+;   SecureVNC-Setup.exe /VERYSILENT /COMPONENTS=server /DEPLOYFILE=\\srv\share\SecureVNC-Deploy.ini
+; Exit code 10 = installed, network is Public; 11 = installed, joining failed; 12 = installed, service setup failed.
 
 #ifndef AppVersion
   #define AppVersion "1.0.0"
@@ -56,6 +59,9 @@ Source: "{#Dist}\Server\*"; DestDir: "{app}\Server"; Excludes: "install-server.p
     Components: server; Flags: ignoreversion recursesubdirs
 Source: "{#Dist}\Client\SecureVNC.Client.exe"; DestDir: "{app}\Client"; Components: client; Flags: ignoreversion
 Source: "{#Dist}\Auth\*"; DestDir: "{app}\Auth"; Components: auth; Flags: ignoreversion recursesubdirs
+; For "Create installation package..." in the Auth Console: this setup itself, and the client.
+Source: "{#Dist}\Client\SecureVNC.Client.exe"; DestDir: "{app}\Auth\Deploy"; Components: auth; Flags: ignoreversion
+Source: "{srcexe}"; DestDir: "{app}\Auth\Deploy"; DestName: "SecureVNC-Setup.exe"; Components: auth; Flags: external ignoreversion; Check: not RunFromDeployFolder
 
 [Icons]
 Name: "{group}\SecureVNC Client";       Filename: "{app}\Client\SecureVNC.Client.exe";  Components: client
@@ -92,9 +98,34 @@ Type: files; Name: "{app}\Auth\setup.log"
 const
   PublicNetworkExitCode = 10;
   JoinFailedExitCode = 11;
+  ServiceFailedExitCode = 12;
 
 var
   CentralPage: TInputQueryWizardPage;
+  ResultCode: Integer;
+
+function DeployFile(): String;
+begin
+  Result := ExpandConstant('{param:DEPLOYFILE|}');
+end;
+
+function RunFromDeployFolder(): Boolean;
+begin
+  Result := CompareText(ExpandConstant('{srcexe}'), ExpandConstant('{app}\Auth\Deploy\SecureVNC-Setup.exe')) = 0;
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := (DeployFile() = '') or FileExists(DeployFile());
+  if not Result then
+    SuppressibleMsgBox('Cannot read ' + DeployFile() + '.' + #13#10#13#10 +
+      'Copy the whole package folder to this computer and try again.', mbCriticalError, MB_OK, IDOK);
+end;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  Result := ResultCode;
+end;
 
 procedure InitializeWizard();
 begin
@@ -113,7 +144,7 @@ end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  Result := (PageID = CentralPage.ID) and not WizardIsComponentSelected('server');
+  Result := (PageID = CentralPage.ID) and ((DeployFile() <> '') or not WizardIsComponentSelected('server'));
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -173,23 +204,29 @@ var
 begin
   LogFile := ExpandConstant('{app}\Server\setup.log');
   Arguments := '';
-  if Trim(CentralPage.Values[0]) <> '' then
+  if DeployFile() <> '' then
+    Arguments := '-DeployFile ' + Quote(DeployFile())
+  else if Trim(CentralPage.Values[0]) <> '' then
     Arguments := '-AuthServer ' + Quote(Trim(CentralPage.Values[0])) +
                  ' -AuthFingerprint ' + Quote(Trim(CentralPage.Values[1])) +
                  ' -JoinKey ' + Quote(Trim(CentralPage.Values[2]));
   WizardForm.StatusLabel.Caption := 'Creating the certificate and starting the SecureVNC service...';
   Code := RunScript(ExpandConstant('{app}\Server\configure-server.ps1'), Arguments, LogFile);
+  ResultCode := Code;
+  if (Code <> 0) and (Code <> PublicNetworkExitCode) and (Code <> JoinFailedExitCode) then
+    ResultCode := ServiceFailedExitCode;
 
+  // Suppressible: a silent installation by a startup script has nobody who could click OK.
   if Code = PublicNetworkExitCode then
-    MsgBox('SecureVNC is installed, but this computer''s network is set to "Public", where Windows blocks incoming connections.' + #13#10#13#10 +
+    SuppressibleMsgBox('SecureVNC is installed, but this computer''s network is set to "Public", where Windows blocks incoming connections.' + #13#10#13#10 +
       'If this is your home or office network, open Settings > Network & internet > (your network) and set "Network profile type" to Private.',
-      mbInformation, MB_OK)
+      mbInformation, MB_OK, IDOK)
   else if Code = JoinFailedExitCode then
-    MsgBox('SecureVNC is installed, but joining the auth server failed (wrong address, fingerprint or join key, or the server is not reachable).' + #13#10#13#10 +
-      'Join later in SecureVNC Manager. Details: ' + LogFile, mbError, MB_OK)
+    SuppressibleMsgBox('SecureVNC is installed, but joining the auth server failed (wrong address, fingerprint or join key, or the server is not reachable).' + #13#10#13#10 +
+      'Join later in SecureVNC Manager. Details: ' + LogFile, mbError, MB_OK, IDOK)
   else if Code <> 0 then
-    MsgBox('Setting up the SecureVNC service failed (code ' + IntToStr(Code) + ').' + #13#10#13#10 +
-      'Details: ' + LogFile, mbError, MB_OK);
+    SuppressibleMsgBox('Setting up the SecureVNC service failed (code ' + IntToStr(Code) + ').' + #13#10#13#10 +
+      'Details: ' + LogFile, mbError, MB_OK, IDOK);
 end;
 
 procedure ConfigureAuth();
@@ -201,8 +238,11 @@ begin
   WizardForm.StatusLabel.Caption := 'Creating the organization CA and starting the SecureVNC Auth Server...';
   Code := RunScript(ExpandConstant('{app}\Auth\configure-auth.ps1'), '', LogFile);
   if Code <> 0 then
-    MsgBox('Setting up the SecureVNC Auth Server failed (code ' + IntToStr(Code) + ').' + #13#10#13#10 +
-      'Details: ' + LogFile, mbError, MB_OK);
+  begin
+    ResultCode := ServiceFailedExitCode;
+    SuppressibleMsgBox('Setting up the SecureVNC Auth Server failed (code ' + IntToStr(Code) + ').' + #13#10#13#10 +
+      'Details: ' + LogFile, mbError, MB_OK, IDOK);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

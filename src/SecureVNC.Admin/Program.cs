@@ -32,6 +32,7 @@ internal static class Program
                 ["cert", "renew"] => CertRenew(),
                 ["export-ca", _] => ExportCa(args[1]),
                 ["join", _, _, _] => Join(args[1], args[2], args[3]),
+                ["join-file", _, ..] => JoinFile(args[1], installed: args.Contains("--installed")),
                 ["leave"] => Leave(),
                 ["status"] => Status(),
                 _ => Usage(),
@@ -60,6 +61,8 @@ internal static class Program
               export-ca <file.cer>     export the CA certificate for clients
               join <server> <ca-fingerprint> <join-key>
                                        use a SecureVNC Auth Server for logins (central mode)
+              join-file <file.ini> [--installed]
+                                       join with the file of an installation package (Auth Console)
               leave                    back to local users (new local CA)
               status                   local or central mode, auth server reachable?
             """);
@@ -206,6 +209,28 @@ internal static class Program
         RequireInit();
         CentralClient.Join(server, fingerprint, joinKey, Console.WriteLine);
         Console.WriteLine("Restart the SecureVNC service to use it now: Restart-Service SecureVNC");
+        return 0;
+    }
+
+    /// <summary>
+    /// Used by the setup and, with --installed, by the package's startup script: 0 = joined, 1 = failed (Main),
+    /// 2 = the package is newer than this program, its setup must run.
+    /// </summary>
+    private static int JoinFile(string path, bool installed)
+    {
+        var deploy = DeployFile.Read(path);
+        if (installed && !deploy.Covers(typeof(Program).Assembly.GetName().Version!)) return 2;
+        RequireInit();
+        if (deploy.IsJoined())
+        {
+            Console.WriteLine($"Already joined to {deploy.AuthServer}.");
+            return 0;
+        }
+        CentralClient.Join(deploy.AuthServer, deploy.Fingerprint, deploy.JoinKey, Console.WriteLine);
+        if (installed)   // the setup starts the service itself
+            foreach (var action in new[] { "stop", "start" })
+                using (var net = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "net.exe"), $"{action} SecureVNC") { UseShellExecute = false })!)
+                    net.WaitForExit();
         return 0;
     }
 

@@ -304,9 +304,27 @@ public sealed partial class CentralAuthService(AuthPaths paths)
                 done.JoinKey = Data.Read(s => s.JoinKey);
                 return done;
             case "newjoinkey":
-                done.JoinKey = Data.Update(s => s.JoinKey = CentralProtocol.NewJoinKey());
-                AuditLine("JOIN-KEY  changed in the Auth Console");
+                done.JoinKey = Data.Update(s =>
+                {
+                    s.DeployKeys.Clear();   // a leaked package must stop working too
+                    return s.JoinKey = CentralProtocol.NewJoinKey();
+                });
+                AuditLine("JOIN-KEY  changed in the Auth Console; the keys of all installation packages are cancelled");
                 return done;
+            case "deploykey":
+            {
+                if (r.Days is < 1 or > 90) throw new ArgumentException("An installation package can be valid for 1 to 90 days.");
+                var key = new DeployKey { Key = CentralProtocol.NewJoinKey(), CreatedUtc = DateTime.UtcNow, ExpiresUtc = DateTime.UtcNow.AddDays(r.Days) };
+                Data.Update(s =>
+                {
+                    s.DeployKeys.RemoveAll(k => k.ExpiresUtc < DateTime.UtcNow.AddDays(-90));
+                    if (s.DeployKeys.Count >= 50) throw new InvalidOperationException("Too many installation packages. 'New join key...' cancels all of them.");
+                    s.DeployKeys.Add(key);
+                });
+                done.JoinKey = key.Key;
+                AuditLine($"DEPLOY-KEY  for an installation package, valid until {key.ExpiresUtc.ToLocalTime():yyyy-MM-dd HH:mm}");
+                return done;
+            }
             case "adduser":
             {
                 if (!UserStore.IsValidName(name)) throw new ArgumentException("User name: " + UserStore.NameRules);
@@ -451,6 +469,7 @@ public sealed partial class CentralAuthService(AuthPaths paths)
                 "verify" => WithComputer(computerCert, ip, c => Verify(request, c, ip)),
                 "ping" => WithComputer(computerCert, ip, c => new CentralResponse { Ok = true, MachineName = c.Name }),
                 "ticket" => IssueTicket(request, ip),
+                "computers" => ListComputers(request, ip),
                 "confirm" => WithComputer(computerCert, ip, c => ConfirmTicket(request, c, ip)),
                 _ => new CentralResponse { Error = "Unknown request." },
             };
@@ -505,22 +524,28 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         string ipKey = $"enroll:{ip}";
         if (_throttle.IsLocked(ipKey)) return new CentralResponse { Error = "Too many failed attempts. Try again later." };
 
-        var expected = Encoding.ASCII.GetBytes(CentralProtocol.NormalizeJoinKey(Data.Read(s => s.JoinKey)));
-        var given = Encoding.ASCII.GetBytes(CentralProtocol.NormalizeJoinKey(r.JoinKey));
-        if (!CryptographicOperations.FixedTimeEquals(expected, given))
+        var name = r.MachineName ?? "";
+        var guid = r.MachineGuid ?? "";
+        bool wellFormed = ComputerNamePattern().IsMatch(name) && !string.IsNullOrEmpty(r.PublicKey) && guid.Length <= 64;
+
+        // A registered computer that proves itself with its own certificate needs no key: the key of the package it was
+        // installed from has usually ended by the time a computer that was off for weeks joins again.
+        bool Proves(ComputerRecord? c) => cert is not null && c is { Revoked: false } && c.Same(name, guid)
+                                          && c.Serials.Contains(cert.SerialNumber, StringComparer.OrdinalIgnoreCase);
+        var (keyOk, keyInfo) = CheckJoinKey(r.JoinKey);
+        if (!keyOk && !(wellFormed && Data.Read(s => Proves(s.FindComputer(name)))))
         {
             _throttle.Fail(ipKey);
-            AuditLine($"JOIN-REFUSED  {r.MachineName} from {ip}: wrong join key");
+            AuditLine($"JOIN-REFUSED  {name} from {ip}: {keyInfo}");
             Thread.Sleep(1000);
-            return new CentralResponse { Error = "Wrong join key." };
+            return new CentralResponse
+            {
+                Error = keyInfo == ExpiredPackage
+                    ? "The key of this installation package has expired. Create a new package in the Auth Console." : "Wrong join key.",
+            };
         }
         _throttle.Success(ipKey);
-
-        var name = r.MachineName ?? "";
-        if (!ComputerNamePattern().IsMatch(name) || string.IsNullOrEmpty(r.PublicKey))
-            return new CentralResponse { Error = "Bad request." };
-        var guid = r.MachineGuid ?? "";
-        if (guid.Length > 64) return new CentralResponse { Error = "Bad request." };
+        if (!wellFormed) return new CentralResponse { Error = "Bad request." };
 
         // Viewers trust a name because of its certificate, so a registered name is not given away for the join key alone:
         // every joined computer holds that key, and plain clones even share the machine GUID. The computer proves itself
@@ -532,6 +557,12 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         Data.Update(s =>
         {
             var record = s.FindComputer(name);
+            if (!keyOk && !Proves(record))   // blocked, deleted or replaced since the check above
+            {
+                refusal = "Wrong join key.";
+                audit = $"JOIN-REFUSED  {name} from {ip}: {keyInfo}";
+                return;
+            }
             if (record is { Revoked: true })
             {
                 refusal = "This computer is blocked in the Auth Console.";
@@ -540,7 +571,7 @@ public sealed partial class CentralAuthService(AuthPaths paths)
             }
             if (record is not null)
             {
-                bool proven = cert is not null && record.Same(name, guid) && record.Serials.Contains(cert.SerialNumber, StringComparer.OrdinalIgnoreCase);
+                bool proven = Proves(record);
                 if (!proven && record.RejoinAllowedUntilUtc < DateTime.UtcNow)
                 {
                     record.RejoinRequestedUtc = DateTime.UtcNow;
@@ -556,7 +587,7 @@ public sealed partial class CentralAuthService(AuthPaths paths)
                 record = new ComputerRecord { Name = name, Pending = s.RequireApproval };
                 s.Computers.Add(record);
             }
-            (issued, var certAddress) = Issue(s, name, r.PublicKey, ip);
+            (issued, var certAddress) = Issue(s, name, r.PublicKey!, ip);
             pending = record.Pending;
             record.MachineGuid = guid;
             record.Serials = [issued.SerialNumber];   // joining again replaces the old certificates
@@ -570,8 +601,27 @@ public sealed partial class CentralAuthService(AuthPaths paths)
             AuditLine(audit!);
             return new CentralResponse { Error = refusal };
         }
-        AuditLine($"JOINED  {name} from {ip}{(pending ? " - waits for approval" : "")}");
+        AuditLine($"JOINED  {name} from {ip} ({(keyOk ? keyInfo : "own certificate")}){(pending ? " - waits for approval" : "")}");
         return Certificate(name, issued!);
+    }
+
+    private const string ExpiredPackage = "the key of its installation package has expired";
+
+    /// <summary>The permanent join key, or the key of an installation package that has not ended. The text is for the audit.</summary>
+    private (bool Ok, string Info) CheckJoinKey(string? key)
+    {
+        static byte[] Bytes(string? k) => Encoding.ASCII.GetBytes(CentralProtocol.NormalizeJoinKey(k));
+        var given = Bytes(key);
+        return Data.Read(s =>
+        {
+            if (CryptographicOperations.FixedTimeEquals(Bytes(s.JoinKey), given)) return (true, "join key");
+            DeployKey? package = null;
+            foreach (var k in s.DeployKeys)
+                if (CryptographicOperations.FixedTimeEquals(Bytes(k.Key), given)) package = k;
+            if (package is null) return (false, "wrong join key");
+            return package.ExpiresUtc > DateTime.UtcNow
+                ? (true, $"package of {package.CreatedUtc.ToLocalTime():yyyy-MM-dd HH:mm}") : (false, ExpiredPackage);
+        });
     }
 
     private CentralResponse Certificate(string name, X509Certificate2 issued) => new()
@@ -633,6 +683,38 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         return new CentralResponse { Ok = true, MachineName = computer.Name };
     }
 
+    /// <summary>Password and code of someone at a viewer, with the lockout for the user and for the viewer's address.</summary>
+    private bool ViewerLogin(CentralRequest r, string viewer, string purpose)
+    {
+        var user = r.User ?? "";
+        string userKey = $"user:{user.ToLowerInvariant()}", clientKey = $"client:{viewer}";
+        bool ok = !_throttle.IsLocked(userKey) && !_throttle.IsLocked(clientKey)
+                  && CheckLogin(user, r.Password ?? "", r.Code ?? "") is not null;
+        if (ok)
+        {
+            _throttle.Success(userKey);
+            _throttle.Success(clientKey);
+            return true;
+        }
+        _throttle.Fail(userKey);
+        _throttle.Fail(clientKey);
+        AuditLine($"LOGIN-FAILED  user '{user}' from {viewer} to {purpose}");
+        Thread.Sleep(1000);
+        return false;
+    }
+
+    private List<ComputerEntry> AllowedComputers() => Data.Read(s => s.Computers.Where(c => !c.Revoked && !c.Pending)
+        .Select(c => new ComputerEntry(c.Name, c.LastAddress)).OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ToList());
+
+    /// <summary>The viewer's list of computers; administrators may connect to all of them.</summary>
+    private CentralResponse ListComputers(CentralRequest r, IPAddress ip)
+    {
+        string viewer = AuthData.Display(ip);
+        if (!ViewerLogin(r, viewer, "the list of computers")) return new CentralResponse { Error = "Authentication failed." };
+        AuditLine($"COMPUTER-LIST  user '{r.User}' from {viewer}");
+        return new CentralResponse { Ok = true, Computers = AllowedComputers() };
+    }
+
     /// <summary>
     /// A viewer asks for a ticket to one computer. Password and code are checked here; the computer only ever sees
     /// the signed ticket, which is bound to it, to this viewer's address and to one connection.
@@ -642,20 +724,7 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         var user = r.User ?? "";
         var computerName = r.Computer ?? "";
         string viewer = AuthData.Display(ip);
-        string userKey = $"user:{user.ToLowerInvariant()}", clientKey = $"client:{viewer}";
-
-        bool ok = !_throttle.IsLocked(userKey) && !_throttle.IsLocked(clientKey)
-                  && CheckLogin(user, r.Password ?? "", r.Code ?? "") is not null;
-        if (!ok)
-        {
-            _throttle.Fail(userKey);
-            _throttle.Fail(clientKey);
-            AuditLine($"LOGIN-FAILED  user '{user}' from {viewer} to {computerName}");
-            Thread.Sleep(1000);
-            return new CentralResponse { Error = "Authentication failed." };
-        }
-        _throttle.Success(userKey);
-        _throttle.Success(clientKey);
+        if (!ViewerLogin(r, viewer, computerName)) return new CentralResponse { Error = "Authentication failed." };
 
         var computer = Data.Read(s => s.FindComputer(computerName));
         if (computer is null || computer.Revoked || computer.Pending)
@@ -681,7 +750,11 @@ public sealed partial class CentralAuthService(AuthPaths paths)
         var (ticket, signature) = Tickets.Sign(payload, key);
         _tickets.Add(payload);
         AuditLine($"TICKET  user '{payload.User}' from {viewer} to {computer.Name}");
-        return new CentralResponse { Ok = true, Ticket = Convert.ToBase64String(ticket), Signature = Convert.ToBase64String(signature) };
+        return new CentralResponse
+        {
+            Ok = true, Ticket = Convert.ToBase64String(ticket), Signature = Convert.ToBase64String(signature),
+            Computers = r.WantComputers ? AllowedComputers() : null,
+        };
     }
 
     /// <summary>The computer asks: did you issue this ticket for me? Each ticket is confirmed once.</summary>
@@ -743,7 +816,7 @@ public sealed partial class CentralAuthService(AuthPaths paths)
                 {
                     using var fresh = CertificateManager.IssueServerCertificate(ca, dns, ips, Tickets.AuthServerEkuOid, TimeSpan.FromDays(1));
                     var leaf = new X509Certificate2(fresh.Export(X509ContentType.Pkcs12), (string?)null, X509KeyStorageFlags.Exportable);
-                    _creds = new ServerCredentials(leaf, _ca!, SslStreamCertificateContext.Create(leaf, [_ca!], offline: true));
+                    _creds = new ServerCredentials(leaf, _ca!, CertificateManager.TlsContext(leaf, _ca!));
                 }
                 _credsCheckedUtc = DateTime.UtcNow;
             }

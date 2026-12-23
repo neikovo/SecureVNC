@@ -7,7 +7,7 @@ namespace SecureVNC.Shared.Central;
 public sealed class AuthPipeRequest
 {
     /// <summary>
-    /// status, setup, unlock, lock, login, list, joinkey, newjoinkey, adduser, setpassword, setsecret, removeuser,
+    /// status, setup, unlock, lock, login, list, joinkey, newjoinkey, deploykey, adduser, setpassword, setsecret, removeuser,
     /// block, allow, delete, allowrejoin, approval, changemaster.
     /// </summary>
     public string Op { get; set; } = "";
@@ -21,6 +21,8 @@ public sealed class AuthPipeRequest
     public long Step { get; set; }
     public string? Computer { get; set; }
     public bool Flag { get; set; }
+    /// <summary>deploykey: how long the key of the installation package works.</summary>
+    public int Days { get; set; }
 }
 
 public sealed record AuthUserInfo(string Name, DateTime CreatedUtc);

@@ -13,7 +13,8 @@ using SecureVNC.Shared.Protocol;
 namespace SecureVNC.Client;
 
 /// <param name="Emergency">Send the password to the computer itself (local emergency account), even if it belongs to an auth server.</param>
-public sealed record ConnectOptions(string Host, int Port, string User, string Password, string Code, bool Emergency = false);
+/// <param name="Address">Where to connect when the name Host is not found. The certificate must still be for Host.</param>
+public sealed record ConnectOptions(string Host, int Port, string User, string Password, string Code, bool Emergency = false, string? Address = null);
 
 /// <summary>How the user answered a certificate question.</summary>
 public delegate bool TrustPrompt(X509Certificate2 ca, bool caChanged);
@@ -83,7 +84,14 @@ public sealed class RfbClient : IDisposable
 
     private void DoConnect(ConnectOptions o, TrustStore trust, TrustPrompt prompt)
     {
-        _tcp = NetworkInfo.Connect(o.Host, o.Port, TimeSpan.FromSeconds(8));
+        try
+        {
+            _tcp = NetworkInfo.Connect(o.Host, o.Port, TimeSpan.FromSeconds(8));
+        }
+        catch (Exception ex) when (o.Address is not null && ex is SocketException or TimeoutException)
+        {
+            _tcp = NetworkInfo.Connect(o.Address!, o.Port, TimeSpan.FromSeconds(8));
+        }
         _tcp.NoDelay = true;
         var ns = _tcp.GetStream();
         ns.ReadTimeout = 30_000;
@@ -150,6 +158,9 @@ public sealed class RfbClient : IDisposable
             var signature = Convert.FromBase64String(response.Signature!);
             Send(w => w.U16((ushort)ticket.Length).Bytes(ticket).U16((ushort)signature.Length).Bytes(signature));
             LoginMethod = $"ticket from {authServer}";
+            AuthServer = authServer;
+            OrganizationCa = new X509Certificate2(trustedCa.RawData);   // the original is disposed with this method
+            Computers = response.Computers;
         }
         else
         {
@@ -218,6 +229,10 @@ public sealed class RfbClient : IDisposable
 
     /// <summary>"ticket from srv01", "local emergency account", ... (shown in the viewer).</summary>
     public string LoginMethod { get; private set; } = "";
+    /// <summary>After a ticket login: the auth server, its CA and the computers it lets this user connect to.</summary>
+    public string? AuthServer { get; private set; }
+    public X509Certificate2? OrganizationCa { get; private set; }
+    public List<ComputerEntry>? Computers { get; private set; }
 
     /// <summary>The organization CA of an auth server, as opposed to one computer's own CA.</summary>
     private static bool IsOrganizationCa(X509Certificate2 ca) => CertificateManager.IsOrganizationCa(ca);

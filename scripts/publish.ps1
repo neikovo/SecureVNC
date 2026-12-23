@@ -3,13 +3,16 @@
 #   dist\Auth    -> SecureVNC Auth Server + Auth Console (central administrators, Windows Server)
 #   dist\Client  -> SecureVNC.Client.exe, runs from anywhere
 #   dist\SecureVNC-Client-Portable.zip -> client for a USB stick, keeps its data next to the exe
-param([string]$Out = (Join-Path $PSScriptRoot '..\dist'))
+param(
+    [string]$Out = (Join-Path $PSScriptRoot '..\dist'),
+    [string]$Version = '1.0.0'   # installation packages compare it with what is installed
+)
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..')
 $Out = [IO.Path]::GetFullPath($Out)
 if (Test-Path $Out) { Remove-Item $Out -Recurse -Force }
 
-$common = @('-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '-p:DebugType=none', '--nologo', '-v', 'quiet')
+$common = @('-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '-p:DebugType=none', "-p:Version=$Version", '--nologo', '-v', 'quiet')
 foreach ($project in 'Server', 'Admin', 'Service', 'Manager') {
     dotnet publish "$root\src\SecureVNC.$project" @common -o "$Out\Server"
     if ($LASTEXITCODE) { throw "$project publish failed" }

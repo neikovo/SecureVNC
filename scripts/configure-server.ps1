@@ -11,6 +11,7 @@ param(
     [string]$AuthServer = '',
     [string]$AuthFingerprint = '',
     [string]$JoinKey = '',
+    [string]$DeployFile = '',   # SecureVNC-Deploy.ini of an installation package, instead of the three values
     [switch]$Remove
 )
 $ErrorActionPreference = 'Stop'
@@ -57,7 +58,11 @@ Stop-SecureVnc
 & $admin init --no-user | Out-Host
 if ($LASTEXITCODE) { throw "SecureVNC.Admin init failed ($LASTEXITCODE)" }
 
-if ($AuthServer) {
+if ($DeployFile) {
+    & $admin join-file $DeployFile | Out-Host
+    if ($LASTEXITCODE) { Write-Warning 'Joining the auth server failed: run the installation package again.'; $joinFailed = $true }
+}
+elseif ($AuthServer) {
     & $admin join $AuthServer $AuthFingerprint $JoinKey | Out-Host
     if ($LASTEXITCODE) { Write-Warning 'Joining the auth server failed: do it later in SecureVNC Manager.'; $joinFailed = $true }
 }
@@ -94,11 +99,11 @@ New-Service -Name $serviceName -BinaryPathName "`"$serviceExe`"" -DisplayName 'S
 sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/5000/restart/30000 | Out-Null
 Start-Service $serviceName
 
+if ($joinFailed) { exit 11 }
 $public = Get-NetConnectionProfile | Where-Object NetworkCategory -eq 'Public'
 if ($public) {
     Write-Warning "Network '$($public.Name -join ', ')' is set to Public: SecureVNC is blocked there. Set it to Private in Windows Settings if this is your home/office LAN."
     exit 10   # the setup program shows this hint
 }
-if ($joinFailed) { exit 11 }
 Write-Host "SecureVNC service running, port $Port."
 exit 0

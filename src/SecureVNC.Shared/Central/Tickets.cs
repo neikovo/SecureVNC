@@ -83,7 +83,17 @@ public static class Tickets
     /// chains to, carrying the auth-server mark, for the address used.
     /// </summary>
     public static CentralResponse RequestTicket(string authServer, X509Certificate2 organizationCa, string user, string password,
-        string code, string computer, byte[] nonce)
+        string code, string computer, byte[] nonce) =>
+        Ask(authServer, organizationCa, new CentralRequest
+        {
+            Op = "ticket", User = user, Password = password, Code = code, Computer = computer, Nonce = Convert.ToBase64String(nonce), WantComputers = true,
+        });
+
+    /// <summary>The computers this administrator may connect to. Uses the code up, like a login.</summary>
+    public static CentralResponse RequestComputers(string authServer, X509Certificate2 organizationCa, string user, string password, string code) =>
+        Ask(authServer, organizationCa, new CentralRequest { Op = "computers", User = user, Password = password, Code = code });
+
+    private static CentralResponse Ask(string authServer, X509Certificate2 organizationCa, CentralRequest request)
     {
         var (host, port) = CentralProtocol.ParseAddress(authServer);
         TcpClient connected;
@@ -105,11 +115,8 @@ public static class Tickets
             EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
         });
-        CentralProtocol.Write(ssl, new CentralRequest
-        {
-            Op = "ticket", User = user, Password = password, Code = code, Computer = computer, Nonce = Convert.ToBase64String(nonce),
-        });
-        return CentralProtocol.Read<CentralResponse>(ssl);
+        CentralProtocol.Write(ssl, request);
+        return CentralProtocol.Read<CentralResponse>(ssl, maxBytes: 4 * 1024 * 1024);   // the list of computers may be long
     }
 
     public static bool IsAuthServer(X509Certificate2 leaf, string host, X509Certificate2 organizationCa)

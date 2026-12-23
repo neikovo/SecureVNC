@@ -1,6 +1,6 @@
 # SecureVNC – Roadmap
 
-Planned work, in the intended order. Done so far: item 0 phase A (1.5.0); items 1 and 2 except DXGI and H.264 (1.6.0).
+Planned work, in the intended order. Done so far: item 0 phase A (1.5.0); items 1 and 2 except DXGI and H.264 (1.6.0); installation packages for many computers and the list of computers in the viewer (1.8.0).
 
 ## Features
 

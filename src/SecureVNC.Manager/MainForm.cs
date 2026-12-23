@@ -29,7 +29,7 @@ internal sealed class MainForm : ManagerForm
         server.Controls.Add(Buttons(
             ("Copy fingerprint", () => Clipboard.SetText(_fingerprint.Text)),
             ("Export CA for clients...", () => ExportCa(ServerPaths.CaCertFile, $"SecureVNC-CA-{Environment.MachineName}.cer",
-                "Copy this file to the client computers (USB stick is safest) and use \"Import CA...\" in SecureVNC Client.")),
+                "Copy this file to the client computers (USB stick is safest) and use \"Import...\" in SecureVNC Client.")),
             ("Restart service", RestartService),
             ("Open logs", () => Process.Start(new ProcessStartInfo(ServerPaths.LogDir) { UseShellExecute = true }))));
 

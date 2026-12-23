@@ -11,6 +11,8 @@ public sealed class AuthState
     /// <summary>Organization CA with its private key (PKCS#12, base64).</summary>
     public string CaPfx { get; set; } = "";
     public string JoinKey { get; set; } = "";
+    /// <summary>Join keys of installation packages, each with its own end date.</summary>
+    public List<DeployKey> DeployKeys { get; set; } = [];
     /// <summary>Administrators; TotpSecret is plain base64 here (the whole state is encrypted).</summary>
     public List<UserRecord> Users { get; set; } = [];
     public List<ComputerRecord> Computers { get; set; } = [];

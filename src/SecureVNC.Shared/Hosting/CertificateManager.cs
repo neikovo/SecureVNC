@@ -116,6 +116,17 @@ public static class CertificateManager
         return dns.All(haveDns.Contains) && ips.All(haveIps.Contains);
     }
 
+    /// <summary>
+    /// What a TLS server sends: its certificate and the CA. .NET puts the CA in the account's "Intermediate CA" store for
+    /// this. With about 50 older CAs of the same name there (a computer initialized again and again), Windows gives up on
+    /// the first attempt and finds the new one on the second.
+    /// </summary>
+    public static SslStreamCertificateContext TlsContext(X509Certificate2 server, X509Certificate2 ca)
+    {
+        try { return SslStreamCertificateContext.Create(server, [ca], offline: true); }
+        catch (CryptographicException) { return SslStreamCertificateContext.Create(server, [ca], offline: true); }
+    }
+
     public static bool HasEku(X509Certificate2 cert, string oid) =>
         cert.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(e => e.EnhancedKeyUsages.Cast<Oid>().Any(o => o.Value == oid));
 
@@ -208,7 +219,6 @@ public static class CertificateManager
         }
 
         var caPublic = new X509Certificate2(ca.Export(X509ContentType.Cert));
-        var context = SslStreamCertificateContext.Create(server, [caPublic], offline: true);
-        return new ServerCredentials(server, caPublic, context);
+        return new ServerCredentials(server, caPublic, TlsContext(server, caPublic));
     }
 }

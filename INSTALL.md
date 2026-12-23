@@ -67,7 +67,7 @@ You can switch a computer between modes later (SecureVNC Manager → **Join auth
 ### Step 2 – your computer
 
 1. Run the setup and choose **Client only** (or unzip the portable client).
-2. Start **SecureVNC Client** and click **Import CA…** for each `.cer` file from step 1. Such a file is trusted only for the computer it came from; connect by that computer's **name**. If you use its IP address, the client asks once.
+2. Start **SecureVNC Client** and click **Import…** for each `.cer` file from step 1. Such a file is trusted only for the computer it came from; connect by that computer's **name**. If you use its IP address, the client asks once.
    (Without importing, the client shows the certificate fingerprint on the first connection; compare it with the one in SecureVNC Manager on that computer.)
 
 Continue with [5. Connecting](#5-connecting).
@@ -86,7 +86,7 @@ Install in this order: **Auth Server → computers → your client.**
    - It encrypts all secrets of the Auth Server and is **not stored anywhere**.
    - **It cannot be recovered.** Write it down and keep it in a safe place. Without it the Auth Server cannot be unlocked and every computer must join a new one.
 3. Add the first administrator: name, password, scan the QR code, enter the code. Add more administrators the same way (tab **Administrators**).
-4. Note these three values from the Auth Console (you need them for every computer):
+4. For many computers click **Create installation package…** (see step 2) and go on with step 2. To join computers by hand, note these values from the Auth Console:
    - **Address** – the server's name or IP address ("Computers connect to: …")
    - **CA fingerprint** – **Copy fingerprint**
    - **Join key** – **Show / hide join key** or **Copy join key** (keep it secret: anyone with it can join a computer)
@@ -95,17 +95,40 @@ Install in this order: **Auth Server → computers → your client.**
 
 > **After every restart of the Auth Server** (e.g. Windows updates) it is **locked**: nobody can log in anywhere. Open the Auth Console and enter the master password.
 
-### Step 2 – each computer you want to control
+### Step 2 – the computers you want to control
 
-**Interactive:**
+**Recommended: the installation package (nothing to type on the computers)**
+
+In the Auth Console click **Create installation package…**, choose the address computers use for this server, how long the package works (7 days by default) and a folder. You get two folders:
+
+| Folder | For | What to do |
+|---|---|---|
+| `SecureVNC-Computers` | every computer you want to control | double-click `Install-SecureVNC.cmd`, confirm as administrator. It installs the server part and joins the auth server. |
+| `SecureVNC-Client` | administrators | copy it and start `SecureVNC.Client.exe`: no installation, no certificate to import. |
+
+*All computers of a domain at once (Group Policy):*
+
+1. Put `SecureVNC-Computers` in a network share. Rights of the share **and** the folder: Administrators full control, **Domain Computers** read, nobody else. Not in NETLOGON or SYSVOL: every domain user can read those.
+2. Group Policy Management → new policy for the computers → *Computer Configuration → Policies → Windows Settings → Scripts → Startup* → **Add**: script `\\server\share\SecureVNC-Computers\Install-SecureVNC.cmd`, parameters `/quiet`.
+3. In the same policy: *Administrative Templates → System → Logon → Always wait for the network at computer startup and logon* → **Enabled**.
+4. Every computer installs and joins at its next start. Computers that are ready are skipped; older versions are updated; a computer that could not join (auth server locked or off) tries again at its next start.
+
+*About the package:*
+
+- `SecureVNC-Deploy.ini` contains a join key that ends with the package. Whoever has the folder can register a computer until then; whoever can **change** it controls every computer that installs from it. Delete it when you are done.
+- For more safety tick **New computers need my approval…** first, and afterwards click **Approve all waiting** in tab **Computers**.
+- If a package leaks: **New join key…** cancels all packages at once. Joined computers keep working.
+- For an image that will be cloned over months choose **No end**.
+
+**By hand, one computer:**
 1. Run the setup and choose **Server only**.
 2. On the page **Central authentication (optional)** enter the **address**, **CA fingerprint** and **join key** from step 1.
 3. Finish the setup. SecureVNC Manager opens and shows "Auth server …: reachable. This computer is registered as …".
 
-**Silent (many computers, script, GPO, Intune):**
+**Silent, with your own tools (Intune etc.):** use the package's `Install-SecureVNC.cmd /quiet`, or pass the values:
 
 ```powershell
-SecureVNC-Setup-1.4.0.exe /VERYSILENT /COMPONENTS=server /AUTHSERVER=srv01 /AUTHFP=AB:CD:...:EF /JOINKEY=XXXX-XXXX-XXXX-XXXX-XXXX-XXXX
+SecureVNC-Setup-1.8.0.exe /VERYSILENT /SUPPRESSMSGBOXES /COMPONENTS=server /AUTHSERVER=srv01 /AUTHFP=AB:CD:...:EF /JOINKEY=XXXX-XXXX-XXXX-XXXX-XXXX-XXXX
 ```
 
 **Later, on an already installed computer:** SecureVNC Manager → **Join auth server…**, or as administrator:
@@ -119,7 +142,8 @@ If approval is required, the computer appears as **WAITING** in the Auth Console
 ### Step 3 – your computer
 
 1. Run the setup and choose **Client only** (or unzip the portable client).
-2. Start **SecureVNC Client** → **Import CA…** → choose `SecureVNC-Organization-CA.cer` from step 1. This one file makes the client trust every joined computer.
+2. Start **SecureVNC Client** → **Import…** → choose `SecureVNC-Organization-CA.cer` from step 1. This one file makes the client trust every joined computer.
+   (Not needed with the ready client from the installation package.)
 3. Make sure your computer can reach the Auth Server on port **5902** (the client gets its ticket there).
 
 ---
@@ -127,10 +151,11 @@ If approval is required, the computer appears as **WAITING** in the Auth Console
 ## 5. Connecting
 
 1. Start **SecureVNC Client**.
-2. Enter the **computer** (name or IP), **port** `5901`, your **user name**, **password** and the current **6-digit code** from Google Authenticator.
+2. Double-click the computer in the list on the left (or type its name or IP address; **port** `5901`), then enter your **user name**, **password** and the current **6-digit code** from Google Authenticator.
 3. Click **Connect**.
 
 Notes:
+- **The list of computers** (mode B) comes from the Auth Server at every login; the first time, enter user, password and code and click **Update list** (or connect to one computer by name). It is for convenience only: the Auth Server decides at each login who may connect. In mode A the list shows computers you connected to before. Type in **Search** to find one.
 - Every connection needs a **new code**; a code works only once (wait for the next one if you connect twice within 30 seconds).
 - The status line in the viewer shows how you logged in, e.g. *ticket from srv01*.
 - On the controlled computer the tray icon turns **red** while someone is connected and shows a notification; it is **green** when nobody is connected. Hovering over it shows its IP address and port.
@@ -160,9 +185,11 @@ Notes:
 | Add / remove an administrator, new phone, new password | Mode A: SecureVNC Manager on each computer. Mode B: Auth Console → **Administrators** |
 | Block a computer (lost, stolen, retired) | Auth Console → **Computers** → **Block** (its certificate expires within 7 days and cannot be renewed) |
 | See who logged in where | Auth Console → **Audit** |
-| New join key (old one leaked) | Auth Console → **New join key…** (joined computers keep working) |
+| New join key (old one leaked) | Auth Console → **New join key…** (joined computers keep working; all installation packages are cancelled) |
 | Lock the Auth Server immediately | Auth Console → **Lock now** |
 | Change the master password | Auth Console → **Change master password…** (delete older backups afterwards: they open with the old password) |
+| Add many computers | Auth Console → **Create installation package…** |
+| Approve many new computers | Auth Console → **Computers** → **Approve all waiting** |
 | Let a reinstalled computer back in | Auth Console → **Computers** → **Allow re-join** |
 | Disconnect everyone from a computer | Tray icon → **Disconnect all**, or SecureVNC Manager → **Restart service** |
 | Service status / restart | SecureVNC Manager or Auth Console, or `services.msc` (*SecureVNC Server*, *SecureVNC Auth Server*) |
@@ -176,7 +203,8 @@ SecureVNC Manager and the Auth Console ask for a SecureVNC login (password + cod
 - You can install SecureVNC (joined to the Auth Server) **before** taking the image, or install it after cloning.
 - On first start a clone notices that its computer name or Windows machine GUID changed, creates its own keys and joins the Auth Server again with the saved join key.
 - Give every clone its **own computer name before it starts on the network**. A clone that still has the original's name is treated as the same computer.
-- An image contains the join key. Treat images as confidential; after an image leaks, create a **New join key** and update the image.
+- An image contains the join key. If it was made with an installation package, clones can join only until that package ends: choose **No end** for images.
+- Treat images as confidential; after an image leaks, create a **New join key** and update the image.
 
 ---
 
@@ -212,6 +240,7 @@ SecureVNC Manager and the Auth Console ask for a SecureVNC login (password + cod
 | "Authentication failed." | Wrong user, password or code, or the code was already used. Wait for the next code. |
 | "Too many failed attempts" | 5 failures lock the account and your address for 5 minutes. |
 | "… does not have a certificate from your organization's auth server" | The computer is not joined (or it is an impostor). Join it, or use Emergency login only if it really uses local accounts. |
+| "The key of this installation package has expired" | Auth Console → **Create installation package…** and use the new one. |
 | "This computer is blocked in the Auth Console" / "waits for approval" | Auth Console → Computers → **Approve / allow**. |
 | "A computer named … is already registered" | The computer was reinstalled, left the auth server, or another one uses this name. If it really is the same computer: Auth Console → **Computers** → select it (**RE-JOIN?**) → **Allow re-join**, then join again within 15 minutes. |
 | "The auth server data was changed outside the auth server" | Someone or something modified `vault.json`. Restore it from a backup and find out who has administrator rights on the server. |
@@ -228,6 +257,7 @@ SecureVNC Manager and the Auth Console ask for a SecureVNC login (password + cod
 - [ ] Mode B: the Auth Server is a dedicated machine with few administrators, current updates, BitLocker, and a firewall that allows only port 5902 from the LAN.
 - [ ] The **master password** is written down and stored safely (e.g. a safe, or two sealed envelopes with two people).
 - [ ] The **join key** is shared only with the people who install computers; change it when it may have leaked.
+- [ ] **Installation packages** are readable only for the computers that need them, writable only for administrators, and deleted afterwards.
 - [ ] Clients have the organization CA imported (no "trust this certificate?" questions in everyday use).
 - [ ] Lost or retired computers are **blocked** in the Auth Console.
 - [ ] The **Audit** tab is checked regularly.

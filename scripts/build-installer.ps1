@@ -15,7 +15,7 @@ $iscc = @(
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) not found. Install it, or set $env:ISCC to ISCC.exe.' }
 
-if (-not $NoPublish) { & "$PSScriptRoot\publish.ps1" }
+if (-not $NoPublish) { & "$PSScriptRoot\publish.ps1" -Version $Version }
 & $iscc /Q "/DAppVersion=$Version" "$root\installer\SecureVNC.iss"
 if ($LASTEXITCODE) { throw "ISCC failed ($LASTEXITCODE)" }
 Write-Host "Setup: $root\dist\SecureVNC-Setup-$Version.exe"

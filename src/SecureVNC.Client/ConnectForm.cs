@@ -1,6 +1,7 @@
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using SecureVNC.Shared.Central;
 using SecureVNC.Shared.Help;
 using SecureVNC.Shared.Protocol;
 
@@ -16,9 +17,17 @@ internal sealed class ConnectForm : Form
     private readonly TextBox _password = new() { Width = 240, UseSystemPasswordChar = true };
     private readonly TextBox _code = new() { Width = 120, MaxLength = 6, Font = new Font(FontFamily.GenericMonospace, 14f) };
     private readonly Button _connect = new() { Text = "Connect", AutoSize = true };
-    private readonly Button _import = new() { Text = "Import CA...", AutoSize = true };
+    private readonly Button _import = new() { Text = "Import...", AutoSize = true };
     private readonly Label _status = new() { AutoSize = true, ForeColor = Color.DimGray };
     private readonly CheckBox _emergency = new() { Text = "Emergency login (local account on that computer, not the auth server)", AutoSize = true };
+
+    // ----- computers to choose from (list of the auth server, and computers used before) -----
+    private readonly TextBox _filter = new() { Width = 330, PlaceholderText = "Search" };
+    private readonly ListView _computers = new() { View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false, Width = 330, Height = 420 };
+    private readonly Button _refresh = new() { Text = "Update list", AutoSize = true };
+    private readonly Label _listStatus = new() { AutoSize = true, ForeColor = Color.DimGray, MaximumSize = new Size(330, 0) };
+    private ComputerList _list = new();
+    private OrganizationProfile? _organization;
 
     private sealed record Settings(string Host, int Port, string User, bool StayInTray = true);
 
@@ -85,7 +94,34 @@ internal sealed class ConnectForm : Form
         helpBox.Controls.Add(helpFlow);
         grid.Controls.Add(helpBox);
         grid.SetColumnSpan(helpBox, 2);
-        Controls.Add(grid);
+
+        var listBox = new GroupBox { Text = "Computers", AutoSize = true, Padding = new Padding(8, 4, 8, 8), Margin = new Padding(3, 3, 12, 3) };
+        var listFlow = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Dock = DockStyle.Fill };
+        _computers.Columns.Add("Name", 180);
+        _computers.Columns.Add("Address", 125);
+        listFlow.Controls.AddRange([_filter, _computers, _refresh, _listStatus]);
+        listBox.Controls.Add(listFlow);
+        _filter.TextChanged += (_, _) => ShowComputers();
+        _filter.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode != Keys.Enter || _computers.Items.Count == 0) return;
+            e.SuppressKeyPress = true;   // Enter in the search: take the first match, do not press Connect
+            ChooseComputer(_computers.Items[0].Text);
+        };
+        _computers.SelectedIndexChanged += (_, _) =>
+        {
+            if (_computers.SelectedItems.Count > 0) _host.Text = _computers.SelectedItems[0].Text;
+        };
+        _computers.DoubleClick += (_, _) =>
+        {
+            if (_computers.SelectedItems.Count > 0) ChooseComputer(_computers.SelectedItems[0].Text);
+        };
+        _refresh.Click += async (_, _) => await UpdateListAsync();
+
+        var columns = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill };
+        columns.Controls.Add(listBox);
+        columns.Controls.Add(grid);
+        Controls.Add(columns);
 
         AcceptButton = _connect;
         _connect.Click += async (_, _) => await ConnectAsync();
@@ -93,6 +129,7 @@ internal sealed class ConnectForm : Form
         _code.KeyPress += (_, e) => e.Handled = !char.IsDigit(e.KeyChar) && !char.IsControl(e.KeyChar);
 
         LoadSettings();
+        LoadComputers();
         Shown += (_, _) => (_host.Text.Length == 0 ? _host : _password).Focus();
 
         _startWithWindows.Checked = IsStartWithWindows();
@@ -197,9 +234,100 @@ internal sealed class ConnectForm : Form
         else key.DeleteValue("SecureVNC Client", throwOnMissingValue: false);
     }
 
+    private void LoadComputers()
+    {
+        try { _organization = ComputerList.UseOrganization(); }
+        catch (Exception ex) { _status.Text = $"The organization file was not used: {ex.Message}"; }
+        _list = ComputerList.Load();
+        ShowComputers();
+    }
+
+    private void ShowComputers()
+    {
+        // Computers with local users are not on any auth server: show the ones used before.
+        var names = _list.Computers.Select(c => c.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var addresses = _list.Computers.Select(c => c.Address).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var used = TrustStore.Load().Hosts.Keys.Where(h => !names.Contains(h) && !names.Contains(h.Split('.')[0]) && !addresses.Contains(h))
+            .Select(h => new ComputerEntry(h, ""));
+        var search = _filter.Text.Trim();
+        var items = _list.Computers.Concat(used)
+            .Where(c => c.Name.Contains(search, StringComparison.OrdinalIgnoreCase) || c.Address.Contains(search, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(c => new ListViewItem([c.Name, c.Address])).ToArray();
+        _computers.BeginUpdate();
+        _computers.Items.Clear();
+        _computers.Items.AddRange(items);
+        _computers.EndUpdate();
+        _refresh.Enabled = _organization is not null;
+        _listStatus.Text = _organization is null
+            ? "Computers you connected to. With an auth server, all its computers appear here after the first connection."
+            : _list.UpdatedUtc == default
+                ? $"Auth server {_organization.AuthServer}. Enter user, password and code, then Update list."
+                : $"{_list.Computers.Count} computers from {_organization.AuthServer}, {_list.UpdatedUtc.ToLocalTime():yyyy-MM-dd HH:mm}. Updated at every login.";
+    }
+
+    /// <summary>Double-click: connect when password and code are there already, otherwise ask for them.</summary>
+    private void ChooseComputer(string name)
+    {
+        _host.Text = name;
+        if (_user.Text.Length == 0) _user.Focus();
+        else if (_password.Text.Length == 0) _password.Focus();
+        else if (_code.Text.Length != 6) _code.Focus();
+        else _connect.PerformClick();
+    }
+
+    private async Task UpdateListAsync()
+    {
+        if (_organization is not { } organization) return;
+        var (user, password, code) = (_user.Text.Trim(), _password.Text, _code.Text.Trim());
+        if (user.Length == 0 || password.Length == 0 || code.Length != 6)
+        {
+            _status.Text = "Enter user, password and the 6-digit code, then Update list.";
+            return;
+        }
+        SetBusy(true, $"Asking {organization.AuthServer} for the computers...");
+        try
+        {
+            var response = await Task.Run(() =>
+            {
+                using var ca = organization.Ca();
+                return Tickets.RequestComputers(organization.AuthServer, ca, user, password, code);
+            });
+            if (!response.Ok) throw new AuthenticationException(response.Error ?? "The auth server refused.");
+            _list = ComputerList.Save(response.Computers ?? []);
+            ShowComputers();
+            _status.Text = "List updated. The code is used up: wait for the next one to connect.";
+        }
+        catch (Exception ex)
+        {
+            _status.Text = "";
+            MessageBox.Show(this, $"The list was not updated:\n{ex.Message}", "SecureVNC", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _code.Clear();
+            SetBusy(false, null);
+            _code.Focus();
+        }
+    }
+
+    /// <summary>The auth server sent its computers along with the ticket.</summary>
+    private void RememberOrganization(RfbClient client)
+    {
+        if (client is not { AuthServer: { } server, OrganizationCa: { } ca, Computers: { } computers }) return;
+        try
+        {
+            ComputerList.Remember(server, ca);
+            _list = ComputerList.Save(computers);
+            _organization = ComputerList.Organization();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* the list is a convenience */ }
+    }
+
     private async Task ConnectAsync()
     {
-        var options = new ConnectOptions(_host.Text.Trim(), (int)_port.Value, _user.Text.Trim(), _password.Text, _code.Text.Trim(), _emergency.Checked);
+        var options = new ConnectOptions(_host.Text.Trim(), (int)_port.Value, _user.Text.Trim(), _password.Text, _code.Text.Trim(), _emergency.Checked,
+            _list.AddressOf(_host.Text.Trim()));
         if (options.Host.Length == 0 || options.User.Length == 0)
         {
             _status.Text = "Enter the computer and the user name.";
@@ -218,6 +346,8 @@ internal sealed class ConnectForm : Form
             var trust = TrustStore.Load();
             var client = await Task.Run(() => RfbClient.Connect(options, trust, AskTrust));
             SaveSettings(options, _stayInTray.Checked);
+            RememberOrganization(client);
+            ShowComputers();
             _password.Clear();
             _code.Clear();
             _status.Text = "";
@@ -270,12 +400,13 @@ internal sealed class ConnectForm : Form
 
     private void ImportCa()
     {
-        using var dlg = new OpenFileDialog { Filter = "Certificate (*.cer;*.crt)|*.cer;*.crt|All files|*.*", Title = "Import server CA" };
+        using var dlg = new OpenFileDialog { Filter = "CA certificate or organization file|*.cer;*.crt;*.json|All files|*.*", Title = "Import a computer's CA, or organization.json from the Auth Console" };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
         try
         {
-            var trust = TrustStore.Load();
-            _status.Text = trust.Import(dlg.FileName);
+            _status.Text = Path.GetExtension(dlg.FileName).Equals(".json", StringComparison.OrdinalIgnoreCase)
+                ? ComputerList.Import(dlg.FileName) : TrustStore.Load().Import(dlg.FileName);
+            LoadComputers();
         }
         catch (Exception ex)
         {
@@ -285,7 +416,8 @@ internal sealed class ConnectForm : Form
 
     private void SetBusy(bool busy, string? status)
     {
-        foreach (Control c in new Control[] { _host, _port, _user, _password, _code, _emergency, _connect, _import }) c.Enabled = !busy;
+        foreach (Control c in new Control[] { _host, _port, _user, _password, _code, _emergency, _connect, _import, _computers, _filter }) c.Enabled = !busy;
+        _refresh.Enabled = !busy && _organization is not null;
         if (status is not null) _status.Text = status;
         UseWaitCursor = busy;
     }

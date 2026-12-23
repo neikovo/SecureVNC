@@ -12,7 +12,7 @@ namespace SecureVNC.Client;
 /// </summary>
 public sealed class TrustStore
 {
-    private static string Dir { get; set; } = ClientPaths.DataDir;
+    internal static string Dir { get; private set; } = ClientPaths.DataDir;
     private static string FilePath => Path.Combine(Dir, "trust.json");
 
     /// <summary>For the self-test only.</summary>
@@ -65,10 +65,18 @@ public sealed class TrustStore
     public string Import(string cerPath)
     {
         using var ca = CertificateManager.FromUntrusted(File.ReadAllBytes(cerPath));
+        return Import(ca);
+    }
+
+    public string Import(X509Certificate2 ca)
+    {
         if (!IsCa(ca)) throw new InvalidOperationException("This file is not a CA certificate.");
         var b64 = Convert.ToBase64String(ca.RawData);
-        if (!ImportedCas.Contains(b64)) ImportedCas.Add(b64);
-        Save();
+        if (!ImportedCas.Contains(b64))
+        {
+            ImportedCas.Add(b64);
+            Save();
+        }
         return CertificateManager.IsOrganizationCa(ca)
             ? "Trusted for every computer of this auth server."
             : $"Trusted only for the computer in its name: {ca.GetNameInfo(X509NameType.SimpleName, forIssuer: false)}.";
